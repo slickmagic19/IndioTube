@@ -11,7 +11,8 @@
 //! the same idea with a condvar, and it is generic enough to test without
 //! yt-dlp or a network.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 struct Slot<T: Clone> {
@@ -216,12 +217,18 @@ impl MissCache {
 /// is the only thing that can tell whether asking now would get in the viewer's
 /// way, and because three screens each keeping their own queue would end up
 /// asking for the same videos three times.
+/// How many background drainers may resolve warmed videos at once. Two
+/// matches the extraction governor's ceiling: when nothing is in the
+/// foreground, both slots can be warming (the first screenful is ready in
+/// roughly half the time); the moment the viewer clicks, the drainers are
+/// preempted (see `ForegroundRegistry`) and the slot is theirs.
+pub const MAX_WARM_DRAINERS: usize = 2;
+
 #[derive(Default)]
 pub struct Prefetch {
     waiting: Mutex<std::collections::VecDeque<String>>,
-    /// A drain is already running. One at a time is the whole point: the queue
-    /// exists to keep background work from arriving all at once.
-    busy: std::sync::atomic::AtomicBool,
+    /// Drainers currently working the queue, out of `MAX_WARM_DRAINERS`.
+    drainers: std::sync::atomic::AtomicUsize,
 }
 
 /// How many videos may wait. Past this the oldest are dropped: they belong to a
@@ -235,15 +242,28 @@ impl Prefetch {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Take the right to drain the queue, if nobody else has it.
+    /// Take a draining slot, if one is free. Up to `MAX_WARM_DRAINERS`
+    /// drainers may run side by side; foreground demand preempts them.
     pub fn claim(&self) -> bool {
-        !self
-            .busy
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        let mut current = self.drainers.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_WARM_DRAINERS {
+                return false;
+            }
+            match self.drainers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
     }
 
     pub fn release(&self) {
-        self.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.drainers.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Add these ids to the back, ignoring the ones already waiting.
@@ -278,6 +298,210 @@ impl Prefetch {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Bounds how many yt-dlp extractions run at the same moment, whoever asked.
+///
+/// Clicking through the feed fast used to spawn a fresh yt-dlp per click —
+/// each one running to completion for a video the viewer had already left —
+/// until several CPU-hungry processes fought over the machine and the window
+/// stopped answering. Two at a time is plenty: an extraction is mostly
+/// network-bound, and the third in line waits a few seconds at worst.
+pub struct ExtractGovernor {
+    running: Mutex<usize>,
+    free: Condvar,
+    max: usize,
+}
+
+pub struct ExtractPermit<'a> {
+    governor: &'a ExtractGovernor,
+}
+
+impl ExtractGovernor {
+    pub fn new(max: usize) -> Self {
+        Self {
+            running: Mutex::new(0),
+            free: Condvar::new(),
+            max: max.max(1),
+        }
+    }
+
+    /// Block until a slot is free, then take it. The permit releases the slot
+    /// on drop — including when the holder unwinds.
+    pub fn acquire(&self) -> ExtractPermit<'_> {
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        while *running >= self.max {
+            running = self.free.wait(running).unwrap_or_else(|p| p.into_inner());
+        }
+        *running += 1;
+        ExtractPermit { governor: self }
+    }
+
+    fn release(&self) {
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        *running = running.saturating_sub(1);
+        self.free.notify_one();
+    }
+}
+
+impl Drop for ExtractPermit<'_> {
+    fn drop(&mut self) {
+        self.governor.release();
+    }
+}
+
+/// Per-video "stop looking, they left" flags shared between the cleanup
+/// command and the running extraction.
+///
+/// The player asks to cancel the moment the viewer picks another video;
+/// the extraction's poll loop sees the flag and kills yt-dlp within a tick
+/// instead of letting it run (and burn) to the 45 s deadline. Flags are
+/// created by the run that needs one and removed when it finishes, so a
+/// later click on the same video always starts with a clean false.
+#[derive(Default)]
+pub struct CancelRegistry {
+    flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl CancelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The flag for `id`, created unset on first use. The caller keeps the
+    /// `Arc` for the whole run; `clear` later removes only that same flag.
+    pub fn flag_for(&self, id: &str) -> Arc<AtomicBool> {
+        let mut flags = self.flags.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(flags.entry(id.to_string()).or_default())
+    }
+
+    /// Ask a running extraction to stop. Unknown or finished videos are a
+    /// no-op: cancelling nothing must never poison the next visit.
+    pub fn cancel(&self, id: &str) {
+        let flags = self.flags.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(flag) = flags.get(id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Remove `id`'s flag after its run — but only if it is still the flag
+    /// that run created. A newer run for the same video owns its own flag by
+    /// then and must not lose it to a slow predecessor's cleanup.
+    pub fn clear(&self, id: &str, flag: &Arc<AtomicBool>) {
+        let mut flags = self.flags.lock().unwrap_or_else(|p| p.into_inner());
+        let ours = flags.get(id).map(|current| Arc::ptr_eq(current, flag)).unwrap_or(false);
+        if ours {
+            flags.remove(id);
+        }
+    }
+}
+
+/// Which videos the viewer is *personally* waiting on right now, and which of
+/// those are merely queued behind the governor.
+///
+/// Background warm-ups run two at a time so a fresh page is ready quickly,
+/// but a click must never wait behind them: a foreground leader that reaches
+/// the governor marks itself blocked, and the warm-up watcher for any other
+/// video then cancels its own run so the slot frees within a tick
+/// (`preempts`). A click on the very video being warmed is the exception —
+/// it shares the warm-up's run as a follower and must not cancel it.
+#[derive(Default)]
+pub struct ForegroundRegistry {
+    /// Foreground callers per video (qualities + playUrl + subtitles ask
+    /// together, so this counts, not flags).
+    waiting: Mutex<HashMap<String, usize>>,
+    /// Foreground leaders queued on the extraction governor.
+    blocked: Mutex<HashSet<String>>,
+    /// The most recent foreground video and when it asked. A cache-hit click
+    /// registers and unregisters within a blink — invisible to a watcher
+    /// polling for live demand — but its first frames still have to start
+    /// up, uncontended, for a moment afterwards.
+    last_foreground: Mutex<(String, u64)>,
+}
+
+impl ForegroundRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock_waiting(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A foreground caller started waiting on `id`.
+    pub fn begin(&self, id: &str) {
+        *self.lock_waiting().entry(id.to_string()).or_default() += 1;
+        let mut last = self
+            .last_foreground
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last = (id.to_string(), crate::stream_cache::now_ms());
+    }
+
+    /// A foreground caller stopped waiting on `id`. Extra ends are harmless.
+    pub fn end(&self, id: &str) {
+        let mut waiting = self.lock_waiting();
+        match waiting.get_mut(id) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                waiting.remove(id);
+            }
+            None => {}
+        }
+    }
+
+    /// The foreground leader for `id` is queued on the governor.
+    pub fn mark_blocked(&self, id: &str) {
+        self.blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string());
+    }
+
+    pub fn clear_blocked(&self, id: &str) {
+        self.blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+    }
+
+    /// True while anyone in the foreground waits on a video other than `id`.
+    pub fn has_foreground_excluding(&self, id: &str) -> bool {
+        self.lock_waiting().keys().any(|waiting| waiting != id)
+    }
+
+    /// Should a background warm of `warm_id` stop for a foreground
+    /// extraction queued on the governor? Only demand for a *different*
+    /// video counts: demand for the warmed video itself shares this run.
+    pub fn preempts(&self, warm_id: &str) -> bool {
+        self.blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|blocked| blocked != warm_id)
+    }
+
+    /// Foreground demand for a video other than `id`: someone waiting right
+    /// now, or someone who asked within `window_ms` — a cache-hit click is
+    /// gone from `waiting` in a blink, but its playback startup still needs
+    /// the machine to itself for a moment. Background warm-ups (and their
+    /// preemption watchers) ask this before starting and while running, so
+    /// a click starts on an idle machine whether the ladder was cached,
+    /// shared, or had to be queued for.
+    pub fn demand_excluding(&self, id: &str, now_ms: u64, window_ms: u64) -> bool {
+        if self.preempts(id) || self.has_foreground_excluding(id) {
+            return true;
+        }
+        let last = self
+            .last_foreground
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !last.0.is_empty()
+            && last.0 != id
+            && now_ms.saturating_sub(last.1) < window_ms
     }
 }
 
@@ -441,12 +665,85 @@ mod tests {
     }
 
     #[test]
-    fn only_one_drainer_at_a_time() {
+    fn at_most_two_drainers_at_a_time() {
+        // Two drainers match the governor's ceiling, so an idle page warms at
+        // twice the pace; a third would only queue on the governor anyway.
         let warm = Prefetch::default();
-        assert!(warm.claim(), "the first caller starts the worker");
-        assert!(!warm.claim(), "a second push must not start another");
+        assert!(warm.claim(), "the first caller starts a worker");
+        assert!(warm.claim(), "a second slot runs beside it");
+        assert!(!warm.claim(), "but never more than the ceiling");
+        warm.release();
+        assert!(warm.claim(), "a released slot can be claimed again");
+        warm.release();
         warm.release();
         assert!(warm.claim());
+    }
+
+    #[test]
+    fn foreground_demand_counts_callers_and_ignores_extra_ends() {
+        let registry = ForegroundRegistry::new();
+        assert!(!registry.has_foreground_excluding("a"));
+        // qualities + playUrl + subtitles ask for the same video together.
+        registry.begin("a");
+        registry.begin("a");
+        registry.begin("b");
+        assert!(registry.has_foreground_excluding("a"), "b waits too");
+        assert!(registry.has_foreground_excluding("b"), "a waits too");
+        registry.end("a");
+        assert!(registry.has_foreground_excluding("b"), "one caller remains on a");
+        registry.end("a");
+        assert!(!registry.has_foreground_excluding("b"));
+        // Ending a video nobody began on must not panic or corrupt the count.
+        registry.end("a");
+        registry.begin("a");
+        assert!(registry.has_foreground_excluding("b"));
+    }
+
+    #[test]
+    fn a_queued_foreground_extraction_preempts_other_warm_ups_only() {
+        let registry = ForegroundRegistry::new();
+        assert!(!registry.preempts("warm-a"), "nobody is waiting");
+        // A click on the warmed video itself shares the run: never cancel it.
+        registry.mark_blocked("warm-a");
+        assert!(!registry.preempts("warm-a"));
+        assert!(registry.preempts("warm-b"), "warm-b yields to the click");
+        registry.clear_blocked("warm-a");
+        assert!(!registry.preempts("warm-b"), "the slot was freed");
+        // A foreground video merely being resolved (not queued) preempts
+        // nothing *specifically* — it already has a slot.
+        registry.begin("click");
+        assert!(!registry.preempts("warm-b"));
+    }
+
+    #[test]
+    fn recent_foreground_demand_still_counts_after_the_caller_left() {
+        // A cache-hit click registers and unregisters almost instantly; the
+        // warm-up watcher must still see it, or its yt-dlp runs straight
+        // through the new video's first frames (measured: a cached click
+        // took 5.5 s to first frame with warm-ups running, 1.5 s without).
+        let registry = ForegroundRegistry::new();
+        {
+            let mut last = registry
+                .last_foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *last = ("clicked".to_string(), 1_000);
+        }
+        assert!(
+            registry.demand_excluding("warm-a", 2_000, 2_500),
+            "the click is still starting up"
+        );
+        assert!(
+            !registry.demand_excluding("clicked", 2_000, 2_500),
+            "its own warm-up (shared run) is not competition"
+        );
+        assert!(
+            !registry.demand_excluding("warm-a", 4_000, 2_500),
+            "the quiet window has passed"
+        );
+        // Live demand counts regardless of the clock.
+        registry.begin("live-click");
+        assert!(registry.demand_excluding("warm-a", 10_000_000, 2_500));
     }
 
     #[test]
@@ -473,5 +770,71 @@ mod tests {
             assert_eq!(handle.join().unwrap().unwrap(), 1);
             assert_eq!(flights.active(), 0, "released as soon as it is over");
         });
+    }
+
+    #[test]
+    fn the_governor_never_runs_more_than_its_maximum() {
+        // Panic-clicking used to put one yt-dlp per click on the machine. The
+        // governor is the ceiling: six askers, never more than two inside.
+        let governor = ExtractGovernor::new(2);
+        let inside = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let governor = &governor;
+                    let inside = Arc::clone(&inside);
+                    let peak = Arc::clone(&peak);
+                    scope.spawn(move || {
+                        let _permit = governor.acquire();
+                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(90));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert_eq!(inside.load(Ordering::SeqCst), 0, "every permit came back");
+        assert!(peak.load(Ordering::SeqCst) <= 2, "never above the ceiling");
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "and the ceiling is actually reached");
+    }
+
+    #[test]
+    fn a_dropped_permit_frees_its_slot_even_on_unwind() {
+        let governor = ExtractGovernor::new(1);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _permit = governor.acquire();
+            panic!("extraction died");
+        }));
+        assert!(crashed.is_err());
+        // Unwind dropped the permit: the next acquire must not block forever.
+        let permit = governor.acquire();
+        drop(permit);
+        let permit = governor.acquire();
+        drop(permit);
+    }
+
+    #[test]
+    fn cancel_flags_are_per_video_and_clear_only_their_own() {
+        let registry = CancelRegistry::new();
+        // Cancelling a video nobody is resolving changes nothing.
+        registry.cancel("never-started");
+        let red = registry.flag_for("red");
+        let blue = registry.flag_for("blue");
+        assert!(!red.load(Ordering::SeqCst));
+        registry.cancel("red");
+        assert!(red.load(Ordering::SeqCst), "the asked-about video stops");
+        assert!(!blue.load(Ordering::SeqCst), "other videos keep going");
+        // The run that owns the flag clears it; the next click starts fresh.
+        registry.clear("red", &red);
+        let red_again = registry.flag_for("red");
+        assert!(!red_again.load(Ordering::SeqCst));
+        // A slow predecessor clearing late must not steal the new run's flag.
+        registry.clear("red", &red);
+        assert!(Arc::ptr_eq(&registry.flag_for("red"), &red_again));
     }
 }

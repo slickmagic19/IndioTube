@@ -13,6 +13,7 @@ import {
   PlaylistPlayIcon, PlusIcon, QueueIcon, ThumbUpIcon,
 } from './icons';
 import { videoCache } from '../screens/DownloadsScreen';
+import { rememberPrefetched } from '../player/warmStreams';
 import { rememberVideo } from '../videoHints';
 import { perfLite } from '../perf';
 import { thumbUrlFor, thumbVariant } from '../thumbs';
@@ -46,17 +47,49 @@ export function VideoCard({ video, showChannel = true, fraction }: {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const prefetchTimer = useRef<number>(0);
 
+  // A card that unmounts mid-hover (feed rebuild) must not leave its timer
+  // behind to warm a video nobody is looking at any more.
+  useEffect(() => () => window.clearTimeout(prefetchTimer.current), []);
+
+  // A card resting in view is a likely click: tell the shell to have its
+  // stream resolved before the pointer even arrives (the same trick the
+  // real YouTube client plays). The shell dedups by its queue and ladder
+  // cache, so this stays cheap; on a lite machine it never fires at all.
+  const cardRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el || perfLite() || video.isLive || video.membersOnly) return;
+    let timer = 0;
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            io.disconnect();
+            window.indio.streams.warm([video.videoId]);
+          }, 700);
+        } else {
+          window.clearTimeout(timer);
+        }
+      }
+    }, { threshold: 0.5, rootMargin: '100px' });
+    io.observe(el);
+    return () => { io.disconnect(); window.clearTimeout(timer); };
+  }, [video.videoId, video.isLive, video.membersOnly]);
+
   const startPrefetch = () => {
     // Prefetching spawns yt-dlp per card, which on a 2 GiB tablet is the most
     // expensive thing the feed can do; keep it to real desktops and to a small
-    // budget, since each ladder is held for hours.
+    // budget, since each ladder is held for hours. The budget is an LRU
+    // (rememberPrefetched): a hard cap filled up once and then never warmed
+    // again for the rest of the session.
     if (perfLite() || video.isLive || video.membersOnly || prefetched.has(video.videoId)) return;
-    if (prefetched.size >= 4) return;
     window.clearTimeout(prefetchTimer.current);
     prefetchTimer.current = window.setTimeout(() => {
-      prefetched.add(video.videoId);
-      window.indio.streams.qualities(video.videoId).catch(() => undefined);
-    }, 350);
+      if (rememberPrefetched(prefetched, video.videoId, 4)) {
+        window.indio.streams.qualities(video.videoId).catch(() => undefined);
+      }
+    }, 150);
   };
   const cancelPrefetch = () => window.clearTimeout(prefetchTimer.current);
 
@@ -72,7 +105,7 @@ export function VideoCard({ video, showChannel = true, fraction }: {
   };
 
   return (
-    <div className="card" data-vid={video.videoId} onClick={() => openVideo(video)}
+    <div className="card" ref={cardRef} data-vid={video.videoId} onClick={() => openVideo(video)}
       onMouseEnter={startPrefetch} onMouseLeave={cancelPrefetch}>
       <Thumb
         src={thumbVariant(video.thumbnail, perfLite())}
@@ -233,8 +266,24 @@ export function RelatedCard({ video, active }: { video: VideoItem; active?: bool
   useEffect(() => {
     setThumb(thumbVariant(video.thumbnail, perfLite()) || fallback);
   }, [video.videoId, video.thumbnail]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Hovering an up-next row warms it exactly like a feed card: the next
+  // click (or autoplay) then starts from a resolved ladder, not a 5 s wait.
+  const hoverTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
+  const startHoverWarm = () => {
+    if (perfLite() || video.isLive || video.membersOnly || prefetched.has(video.videoId)) return;
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => {
+      if (rememberPrefetched(prefetched, video.videoId, 4)) {
+        window.indio.streams.qualities(video.videoId).catch(() => undefined);
+      }
+    }, 150);
+  };
   return (
-    <div className="related-item" onClick={() => openVideo(video)} style={active ? { background: 'var(--chip)' } : undefined}>
+    <div className="related-item" onClick={() => openVideo(video)}
+      onMouseEnter={startHoverWarm}
+      onMouseLeave={() => window.clearTimeout(hoverTimer.current)}
+      style={active ? { background: 'var(--chip)' } : undefined}>
       <div className="thumb">
         <img src={thumb} alt="" loading="lazy"
           onError={() => { if (thumb !== fallback) setThumb(fallback); }} />

@@ -263,6 +263,9 @@ export interface IndioBridge {
     /** Tell the shell these videos are on screen. Fire and forget: it returns
      *  how many were handed over and never waits for the work. */
     warm(videoIds: string[]): number;
+    /** The viewer moved on: stop this video's in-flight extraction now.
+     *  Fire and forget, like warm. */
+    ladderCancel?(videoId: string): void;
     localUrl(file: string): Promise<string>;
     ffmpeg(): Promise<boolean>;
   };

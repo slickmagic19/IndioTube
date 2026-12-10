@@ -33,7 +33,16 @@ function hasMsvcLinker() {
   const paths = (process.env.PATH || '').split(path.delimiter);
   return paths.some((dir) => {
     try {
-      return fs.existsSync(path.join(dir, 'link.exe'));
+      // A bare link.exe proves nothing: Git for Windows ships GNU
+      // coreutils' `link` in usr\bin, which sits on PATH in Git Bash and
+      // PowerShell alike. rustc happily invokes it as its "linker" and
+      // fails with "extra operand". The MSVC link.exe always travels with
+      // lib.exe in the same bin directory (Hostx64\x64 and friends), which
+      // coreutils does not ship — require both before trusting the path.
+      return (
+        fs.existsSync(path.join(dir, 'link.exe')) &&
+        fs.existsSync(path.join(dir, 'lib.exe'))
+      );
     } catch {
       return false;
     }

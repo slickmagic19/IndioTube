@@ -264,7 +264,7 @@ export function bufferedBytes(index: TrackIndex, ranges: BufferedTimeRanges): nu
  * keeps the session alive where a single failure used to end it and drop the
  * viewer into the two-element fallback. Pinned by a unit test.
  */
-export const FETCH_ATTEMPTS = 2;
+export const FETCH_ATTEMPTS = 3;
 export const FETCH_RETRY_MS = 250;
 
 /**
@@ -758,6 +758,53 @@ export class MseSession {
             // Everything needed ahead is buffered; trim what is far behind.
             this.evict(now);
             return;
+          }
+          if (!this.primed) {
+            // Opening picture (also after a seek): fetch the first segment
+            // of EVERY track at once instead of queueing audio behind the
+            // whole video segment. The two SourceBuffers are independent,
+            // so neither fetch nor append waits on the other track, and the
+            // element can start with sound and picture together. Each fetch
+            // stays one segment small, exactly as the serial path below
+            // would make it; batching to the horizon begins next round.
+            type Job = {
+              track: Track;
+              chunk: NonNullable<ReturnType<typeof chunkAt>>;
+              data: ArrayBuffer;
+              gen: number;
+            };
+            const jobs: Promise<Job | null>[] = this.tracks.map(async (track) => {
+              const first = track.index.segments[track.next];
+              if (!first) return null;
+              const chunk = chunkAt(track.index, track.next, first.time + Math.max(first.duration, 1));
+              if (!chunk) return null;
+              const data = await this.fetchBytes(track.url, chunk.start, chunk.end);
+              return { track, chunk, data, gen: track.gen };
+            });
+            const results = (await Promise.all(jobs)).filter((r): r is Job => r !== null);
+            let advanced = false;
+            for (const r of results) {
+              if (this.disposed) return;
+              // The viewer seeked while this was downloading: leave the
+              // index alone; the next round (still unprimed) fetches the
+              // segment under the new playhead.
+              if (r.track.gen !== r.gen) continue;
+              let appended = await this.append(r.track, r.data);
+              if (!appended && !this.disposed) {
+                this.reclaim(r.track, this.video.currentTime || 0);
+                appended = await this.append(r.track, r.data);
+              }
+              if (this.disposed) return;
+              if (!appended) throw new Error('stream append failed');
+              if (r.track.gen !== r.gen) continue;
+              r.track.next = r.chunk.first + r.chunk.count;
+              advanced = true;
+            }
+            if (advanced) {
+              this.primed = true;
+              this.snapForward();
+            }
+            continue;
           }
           // One range request for the whole run of segments the horizon needs:
           // a round trip per segment leaves the pipe idle, and every extra

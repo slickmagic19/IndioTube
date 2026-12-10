@@ -246,6 +246,9 @@ class StreamResolver(private val http: OkHttpClient) {
     companion object {
         private const val TTL_MS = 5 * 3600 * 1000L // URLs live ~6h
         private const val MISS_TTL_MS = 60 * 1000L
+        // A forced refresh that lands within this window of a completed
+        // extraction reuses that ladder (see qualities()).
+        private const val FORCE_JOIN_MS = 10 * 1000L
         @Volatile private var inited = false
 
         fun init(http: OkHttpClient) {
@@ -282,8 +285,15 @@ class StreamResolver(private val http: OkHttpClient) {
 
     // Streams behind an explicit quality selection. "video" and "audio" are
     // the two halves the player merges; "muxed" is the one-file variant.
-    fun resolveTrackBlocking(videoId: String, kind: String, height: Int): ResolvedStream {
-        val qualities = qualities(videoId)
+    // forceRefresh bypasses the cache — the data source passes it when the
+    // CDN rejected the cached URL, so the retry opens a freshly minted one.
+    fun resolveTrackBlocking(
+        videoId: String,
+        kind: String,
+        height: Int,
+        forceRefresh: Boolean = false,
+    ): ResolvedStream {
+        val qualities = qualities(videoId, forceRefresh)
         return when (kind) {
             "audio" -> qualities.audio
                 ?: throw IOException("No audio stream was offered for this video")
@@ -326,6 +336,15 @@ class StreamResolver(private val http: OkHttpClient) {
                 if (!forceRefresh) {
                     cache[videoId]?.let {
                         if (System.currentTimeMillis() - it.at < TTL_MS) return@withLock it.qualities
+                    }
+                } else {
+                    // A sibling track's own refresh may have extracted a
+                    // ladder moments ago (both halves of a merged source can
+                    // be rejected together). URLs minted seconds ago are
+                    // exactly as fresh as a new extraction would be, so reuse
+                    // them instead of extracting twice in a row.
+                    cache[videoId]?.let {
+                        if (System.currentTimeMillis() - it.at < FORCE_JOIN_MS) return@withLock it.qualities
                     }
                 }
                 try {

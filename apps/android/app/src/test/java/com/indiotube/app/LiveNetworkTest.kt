@@ -10,6 +10,7 @@ import com.indiotube.app.data.SponsorBlock
 import com.indiotube.app.data.StreamResolver
 import com.indiotube.app.data.downloadSources
 import com.indiotube.app.data.playsAutoStream
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -19,6 +20,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Test
 
 // Live smoke tests against real YouTube. No mocks, no fixtures that rot: the
@@ -325,7 +327,7 @@ class LiveNetworkTest {
     // The quality sheet is only honest if it lists the real ladder: muxed
     // heights plus the higher video-only heights that get paired with audio.
     @Test
-    fun qualityLadderExtracts() = runBlocking {
+    fun qualityLadderExtracts() = liveRunBlocking {
         StreamResolver.init(http)
         val resolver = StreamResolver(http)
         val qualities = resolver.qualities(videoId)
@@ -350,7 +352,7 @@ class LiveNetworkTest {
     // Both halves of a merged quality must be fetchable media URLs, otherwise
     // selecting that quality would break playback.
     @Test
-    fun explicitQualityTracksArePlayable() = runBlocking {
+    fun explicitQualityTracksArePlayable() = liveRunBlocking {
         StreamResolver.init(http)
         val resolver = StreamResolver(http)
         val qualities = resolver.qualities(videoId)
@@ -387,7 +389,7 @@ class LiveNetworkTest {
     // cached ladder, so the ladder must be servable from the cache, and any
     // rung above the muxed Auto must map onto a stream the player can open.
     @Test
-    fun aHighDefaultQualityMapsOntoARealRung() = runBlocking {
+    fun aHighDefaultQualityMapsOntoARealRung() = liveRunBlocking {
         StreamResolver.init(http)
         val resolver = StreamResolver(http)
         val qualities = resolver.qualities(videoId)
@@ -395,7 +397,7 @@ class LiveNetworkTest {
         assertSame("the ladder is served from the cache", qualities, resolver.cachedQualities(videoId))
 
         val aboveAuto = qualities.options.firstOrNull { it.height > (qualities.auto?.height ?: 0) }
-            ?: return@runBlocking // this video tops out at the muxed file
+            ?: return@liveRunBlocking // this video tops out at the muxed file
 
         assertFalse("a rung above Auto is a real switch", qualities.playsAutoStream(aboveAuto.height))
         assertEquals(
@@ -409,7 +411,7 @@ class LiveNetworkTest {
     // Switching quality used to be able to serve another video's stream. The
     // resolver cache is per video; pin that two videos never share tracks.
     @Test
-    fun qualityLaddersArePerVideo() = runBlocking {
+    fun qualityLaddersArePerVideo() = liveRunBlocking {
         StreamResolver.init(http)
         val resolver = StreamResolver(http)
         val first = resolver.qualities(videoId)
@@ -443,7 +445,7 @@ class LiveNetworkTest {
     // WebVTT rendition. Manual captions win over auto-generated ones for the
     // same language, and the URL must actually serve cues.
     @Test
-    fun captionsResolveToPlayableVtt() = runBlocking {
+    fun captionsResolveToPlayableVtt() = liveRunBlocking {
         StreamResolver.init(http)
         val resolver = StreamResolver(http)
         val qualities = resolver.qualities(videoId)
@@ -491,6 +493,29 @@ class LiveNetworkTest {
             segments.zipWithNext().all { (a, b) -> a.startMs <= b.startMs },
         )
         assertTrue("segments need a positive span", segments.all { it.endMs > it.startMs })
+    }
+
+    // YouTube intermittently answers the extractor with its sign-in/bot
+    // check (SignInConfirmNotBotException) depending on the calling IP's
+    // reputation — from a flagged address it fails every extraction.
+    // That says nothing about the app (ladder shaping is pinned by the
+    // offline StreamResolver unit tests), so a bot-walled live run is
+    // marked inconclusive rather than failed. Any other error still
+    // fails loudly.
+    private fun <T> liveRunBlocking(block: suspend () -> T): T = runBlocking {
+        try {
+            block()
+        } catch (e: IOException) {
+            val botWalled = generateSequence(e as Throwable) { it.cause }
+                .any { it.javaClass.simpleName == "SignInConfirmNotBotException" }
+            if (botWalled) {
+                Assume.assumeNoException(
+                    "YouTube bot-check blocked this IP; live extraction inconclusive here",
+                    e,
+                )
+            }
+            throw e
+        }
     }
 
     private fun probeStream(url: String): Pair<Int, Long> {

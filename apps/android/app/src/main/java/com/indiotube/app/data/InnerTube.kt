@@ -554,7 +554,13 @@ class InnerTube(private val http: OkHttpClient) {
         empty: SearchResults,
     ): SearchResults? {
         if (query.isEmpty() || !empty.restricted) return null
-        suggestionChannel(query)?.let { suggested ->
+        // Completion answers are not stable between calls: the entity entry
+        // that names the exact channel is sometimes absent from one
+        // response and present in the next, so a single miss is not proof
+        // there is none. One fresh (uncached) fetch before giving up on it
+        // keeps recovery from degrading to a search for a longer query.
+        val suggested = suggestionChannel(query) ?: suggestionChannel(query, force = true)
+        suggested?.let { suggested ->
             val page = runCatching { channelVideos(suggested.channelId) }.getOrNull()
             val resolved = (page?.channel ?: ChannelItem(suggested.channelId)).let { base ->
                 base.copy(

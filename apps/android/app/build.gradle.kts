@@ -13,8 +13,8 @@ android {
         applicationId = "com.indiotube.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 137
-        versionName = "0.1.37"
+        versionCode = 138
+        versionName = "0.1.38"
     }
 
     // The keystore and its passwords are never committed. Provide them in

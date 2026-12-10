@@ -232,6 +232,9 @@ fun HomeScreen(container: Container, ui: UiRefs) {
         loading = true
         load()
         loading = false
+        // Have the top cards' stream ladders ready before the first tap;
+        // extraction is the slow part of starting a video on this app.
+        container.warmLadders(feed?.videos.orEmpty().ifEmpty { localVideos })
     }
 
     // Tapping the Home tab again (or the IndioTube wordmark) reloads the feed
@@ -248,6 +251,7 @@ fun HomeScreen(container: Container, ui: UiRefs) {
         localFeeds.clear()
         load(force = true)
         loading = false
+        container.warmLadders(feed?.videos.orEmpty().ifEmpty { localVideos })
         listState.scrollToItem(0)
     }
 

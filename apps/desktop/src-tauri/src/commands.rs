@@ -1,9 +1,22 @@
 //! The `window.indio` command surface, backed by indio-core.
 //!
+//! Heavy commands here are `async` wrappers around `spawn_blocking`, never
+//! plain sync bodies: Tauri runs a sync command inline on the WebView2 UI
+//! thread (see tauri-macros `body_blocking` + wry's ipc handler), so a sync
+//! body that blocks on ureq or yt-dlp for seconds freezes the window —
+//! exactly the "not responding" ghosting seen when clicking through the feed
+//! fast. The original bodies below are unchanged; they run as the blocking
+//! closure's payload with an owned `Arc<AppState>`. Only commands that
+//! return in microseconds (cancel a lookup, format a URL, read a version)
+//! stay sync. Do not add new sync bodies that touch the network or a
+//! child process.
+//!
 //! Every command returns the same wrapper object the Electron preload used
 //! (`{ feed }`, `{ results }`, `{ page }`, …) so the renderer's calls map one to
 //! one and only the bridge has to know about the transport.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use indio_core::innertube::{
@@ -15,6 +28,7 @@ use indio_core::quality::QualityLadder;
 use serde_json::{json, Value};
 use tauri::{Manager, State};
 
+use crate::extract::ForegroundRegistry;
 use crate::http::UreqTransport;
 use crate::ytdlp;
 use crate::AppState;
@@ -45,7 +59,7 @@ fn with_tube<T>(
 }
 
 #[tauri::command]
-pub async fn indio_init(state: State<'_, AppState>, lang: Option<String>, country: Option<String>) -> Result<Value, String> {
+pub fn indio_init(state: State<'_, Arc<AppState>>, lang: Option<String>, country: Option<String>) -> Result<Value, String> {
     let mut guard = state
         .tube
         .lock()
@@ -100,14 +114,17 @@ pub fn utc_ymd() -> (i32, u32, u32) {
 /// relaunch feel slow.
 #[tauri::command]
 pub async fn home(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     library: State<'_, crate::LibraryState>,
     params: Option<String>,
     force: Option<bool>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    let library = Arc::clone(&library.0);
+    tauri::async_runtime::spawn_blocking(move || {
     let force = force.unwrap_or(false);
     let factory = crate::tube_factory(&state);
-    let lib = library.0.state();
+    let lib = library.state();
     if params.is_none() && !force {
         if let Some(page) = state.local_feed.instant_page(&lib, &factory) {
             eprintln!("[indio] home from the saved mix");
@@ -155,27 +172,38 @@ pub async fn home(
         "continuation": Value::Null,
         "local": true,
     }}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn home_cont(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn home_cont(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let feed = with_tube(&state, |tube| tube.home_continuation(&token).map_err(err))?;
     Ok(json!({ "feed": feed }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Infinite Home paging, drawn from the same local pool as the first page.
 #[tauri::command]
 pub async fn home_more(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     library: State<'_, crate::LibraryState>,
     exclude_ids: Option<Vec<String>>,
     limit: Option<usize>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    let library = Arc::clone(&library.0);
+    tauri::async_runtime::spawn_blocking(move || {
     let exclude = exclude_ids.unwrap_or_default();
     let limit = limit
         .unwrap_or(crate::local_feed::PAGE_SIZE)
         .clamp(1, crate::local_feed::RANK_LIMIT);
-    let lib = library.0.state();
+    let lib = library.state();
     let factory = crate::tube_factory(&state);
     let videos = state.local_feed.more(&lib, &exclude, limit, &factory);
     eprintln!(
@@ -184,10 +212,15 @@ pub async fn home_more(
         exclude.len()
     );
     Ok(json!({ "videos": videos }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn trending(state: State<'_, AppState>, force: Option<bool>) -> Result<Value, String> {
+pub async fn trending(state: State<'_, Arc<AppState>>, force: Option<bool>) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let _ = force;
     // Signed-out FEtrending is dead, so Trending is the "popular" search tab;
     // a failure answers with an empty feed rather than an error, as before.
@@ -208,6 +241,9 @@ pub async fn trending(state: State<'_, AppState>, force: Option<bool>) -> Result
         continuation: results.continuation,
     };
     Ok(json!({ "feed": feed }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn video_entries(entries: Vec<SearchEntry>) -> Vec<indio_core::innertube::VideoItem> {
@@ -221,7 +257,9 @@ fn video_entries(entries: Vec<SearchEntry>) -> Vec<indio_core::innertube::VideoI
 }
 
 #[tauri::command]
-pub async fn trending_cont(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn trending_cont(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let results = with_tube(&state, |tube| tube.search_continuation(&token).map_err(err))?;
     let feed = Feed {
         chips: Vec::new(),
@@ -229,14 +267,19 @@ pub async fn trending_cont(state: State<'_, AppState>, token: String) -> Result<
         continuation: results.continuation,
     };
     Ok(json!({ "feed": feed }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn search(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     query: String,
     filters: Option<Value>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let filters = filters.unwrap_or(Value::Null);
     let number = |key: &str| filters.get(key).and_then(Value::as_u64).map(|n| n as u32);
     let params = build_search_params(SearchFilters {
@@ -249,12 +292,20 @@ pub async fn search(
         tube.raw_search(&query, params.as_deref()).map_err(err)
     })?;
     Ok(json!({ "results": results }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn search_cont(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn search_cont(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let results = with_tube(&state, |tube| tube.search_continuation(&token).map_err(err))?;
     Ok(json!({ "results": results }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The completion endpoint is a JSONP-ish array, not InnerTube; the JavaScript
@@ -295,10 +346,12 @@ fn parse_suggestions(text: &str) -> Vec<String> {
 
 #[tauri::command]
 pub async fn suggest(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     query: String,
     force: Option<bool>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let _ = force;
     let q = query.trim().to_string();
     if q.is_empty() {
@@ -321,16 +374,21 @@ pub async fn suggest(
         }
         _ => Ok(json!({ "suggestions": [] })),
     }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---- channels ----------------------------------------------------------------
 
 #[tauri::command]
 pub async fn channel(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     channel_id: String,
     params: Option<String>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     // No params means the Videos tab (the JavaScript default); asking with no
     // params at all gets the channel's Featured page instead.
     let params = match params.filter(|p| !p.is_empty()) {
@@ -342,90 +400,143 @@ pub async fn channel(
             .map_err(err)
     })?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn channel_cont(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     token: String,
     channel_id: Option<String>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| {
         tube.channel_continuation(&token, channel_id.as_deref().unwrap_or(""))
             .map_err(err)
     })?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn channel_live(state: State<'_, AppState>, channel_id: String) -> Result<Value, String> {
+pub async fn channel_live(state: State<'_, Arc<AppState>>, channel_id: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| {
         tube.channel_videos(&channel_id, Some(CHANNEL_TAB_LIVE), false)
             .map_err(err)
     })?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn channel_playlists(state: State<'_, AppState>, channel_id: String) -> Result<Value, String> {
+pub async fn channel_playlists(state: State<'_, Arc<AppState>>, channel_id: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| {
         tube.channel_playlists_page(&channel_id, None, false)
             .map_err(err)
     })?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn channel_playlists_cont(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn channel_playlists_cont(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| {
         tube.channel_playlists_continuation(&token).map_err(err)
     })?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn channel_about(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     channel_id: String,
     token: Option<String>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let about = with_tube(&state, |tube| {
         tube.channel_about(&channel_id, token.as_deref(), false)
             .map_err(err)
     })?;
     Ok(json!({ "about": about }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---- watch / comments / playlists --------------------------------------------
 
 #[tauri::command]
-pub async fn watch(state: State<'_, AppState>, video_id: String) -> Result<Value, String> {
+pub async fn watch(state: State<'_, Arc<AppState>>, video_id: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let data = with_tube(&state, |tube| tube.watch(&video_id).map_err(err))?;
     Ok(json!({ "data": data }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn watch_more(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn watch_more(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| tube.watch_continuation(&token).map_err(err))?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn comments(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn comments(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| tube.comments(&token).map_err(err))?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn playlist(state: State<'_, AppState>, playlist_id: String) -> Result<Value, String> {
+pub async fn playlist(state: State<'_, Arc<AppState>>, playlist_id: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| tube.playlist(&playlist_id).map_err(err))?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn playlist_cont(state: State<'_, AppState>, token: String) -> Result<Value, String> {
+pub async fn playlist_cont(state: State<'_, Arc<AppState>>, token: String) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let page = with_tube(&state, |tube| tube.playlist_continuation(&token).map_err(err))?;
     Ok(json!({ "page": page }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---- streams -----------------------------------------------------------------
@@ -440,13 +551,32 @@ fn now_ms() -> u64 {
 }
 
 /// A ladder from the cache, in memory or on disk, if it is still fresh.
+/// A hit refreshes the entry's timestamp: the map is evicted oldest-first,
+/// and the top of the feed is the likeliest next click — a deep scroll
+/// warming dozens of cards must not evict the ladder the viewer is about
+/// to ask for (measured: a warmed top card came back as an 8 s cold
+/// extraction because visibility warm-ups had rotated it out).
 fn cached_ladder(state: &AppState, video_id: &str) -> Option<QualityLadder> {
-    let cache = state
+    let mut cache = state
         .streams
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (at, ladder) = cache.get(video_id)?;
-    (now_ms().saturating_sub(*at) < STREAM_TTL.as_millis() as u64).then(|| ladder.clone())
+    touch_ladder(&mut cache, video_id, now_ms())
+}
+
+/// The fresh ladder for `video_id` out of `cache`, with its timestamp
+/// refreshed; `None` when absent or stale. Split out for testing.
+fn touch_ladder(
+    cache: &mut std::collections::HashMap<String, (u64, QualityLadder)>,
+    video_id: &str,
+    now: u64,
+) -> Option<QualityLadder> {
+    let (at, ladder) = cache.get_mut(video_id)?;
+    if now.saturating_sub(*at) >= STREAM_TTL.as_millis() as u64 {
+        return None;
+    }
+    *at = now;
+    Some(ladder.clone())
 }
 
 /// Keep the resolved ladder in memory for this run and on disk for the next
@@ -461,8 +591,11 @@ fn store_ladder(state: &AppState, video_id: &str, ladder: &QualityLadder) {
         cache.insert(video_id.to_string(), (now_ms(), ladder.clone()));
         // Ladders are held for five hours and each one carries every stream URL
         // of the video; an unbounded map grows for the whole session on a
-        // device where memory is the scarce resource. Keep the newest handful.
-        const STREAM_CACHE_MAX: usize = 24;
+        // device where memory is the scarce resource. Keep the newest
+        // handful — a page of warmed cards plus a watch session's worth.
+        // (24 was too few once visibility warm-ups joined in: scrolling the
+        // feed rotated the top cards' ladders out before they were clicked.)
+        const STREAM_CACHE_MAX: usize = 64;
         while cache.len() > STREAM_CACHE_MAX {
             let Some(oldest) = cache
                 .iter()
@@ -479,14 +612,48 @@ fn store_ladder(state: &AppState, video_id: &str, ladder: &QualityLadder) {
     std::thread::spawn(move || crate::stream_cache::save(&path, &snapshot, now_ms()));
 }
 
+/// Marks one foreground ladder request for its whole stay in `ladder_for`, so
+/// background warm-ups can tell "the viewer is waiting on this" apart from
+/// their own work (and yield to it). Dropping — including on an early
+/// return — unmarks; background warm-ups never register.
+struct ForegroundGuard<'a> {
+    registry: &'a ForegroundRegistry,
+    video_id: String,
+}
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.end(&self.video_id);
+    }
+}
+
 /// The resolved ladder for a video: the in-memory cache, then the disk cache it
 /// came from, then one shared yt-dlp run. `force` (a quality change on a broken
-/// stream) skips the caches.
-fn ladder_for(state: &AppState, video_id: &str, force: bool) -> Result<QualityLadder, String> {
+/// stream) skips the caches. `background` marks warm-up work: it does not
+/// register as foreground demand and is preempted the moment a real click
+/// queues behind it (see `extract::ForegroundRegistry`).
+fn ladder_for(
+    state: &AppState,
+    video_id: &str,
+    force: bool,
+    background: bool,
+) -> Result<QualityLadder, String> {
+    let _foreground = if background {
+        None
+    } else {
+        state.ladder_foreground.begin(video_id);
+        Some(ForegroundGuard {
+            registry: &state.ladder_foreground,
+            video_id: video_id.to_string(),
+        })
+    };
     state.ensure_streams_loaded();
     if !force {
         if let Some(ladder) = cached_ladder(state, video_id) {
             eprintln!("[indio] ladder {video_id} from the saved cache");
+            if background {
+                prefetch_starts(state, video_id, &ladder);
+            }
             return Ok(ladder);
         }
         if state.stream_misses.held(video_id, now_ms(), MISS_TTL_MS) {
@@ -503,13 +670,67 @@ fn ladder_for(state: &AppState, video_id: &str, force: bool) -> Result<QualityLa
     // "someone else is already resolving this one" is the difference between a
     // two-second start and a twenty-second one, so the log says which happened.
     let sharing = state.ladder_flight.is_running(&key);
+    // The flag the player flips when the viewer picks another video: the
+    // extraction below polls it and kills yt-dlp within a tick. Followers of
+    // the same flight share it — they are stale for the same reason.
+    let cancel = state.extract_cancels.flag_for(video_id);
+    let cancel_run = Arc::clone(&cancel);
     let started = Instant::now();
     let outcome = state.ladder_flight.run(&key, move || {
-        // A caller that started before us may have finished while we queued.
-        if let Some(ladder) = cached_ladder(state, &id) {
-            return Ok(ladder);
+        // A caller that started before us may have finished while we queued —
+        // unless this caller forced the run *because* the cached ladder is
+        // the problem (its signed URLs were rejected by the CDN, or the
+        // player is recovering from a stream failure). Handing a forced
+        // caller the cached ladder would hand back the very URLs that just
+        // failed, so a forced run always re-extracts.
+        if !force {
+            if let Some(ladder) = cached_ladder(state, &id) {
+                return Ok(ladder);
+            }
         }
-        let info = ytdlp::extract(&ytdlp, &id)?;
+        if cancel_run.load(Ordering::Relaxed) {
+            return Err(ytdlp::CANCELLED.to_string());
+        }
+        // At most two yt-dlp processes at once, whoever is asking: clicking
+        // through the feed must not put a CPU-hungry sidecar per click on the
+        // machine (that pile-up is what froze the window). A foreground run
+        // announces itself as blocked while it queues, so a warm-up holding
+        // a slot is stopped for it instead of delaying the click.
+        if !background {
+            state.ladder_foreground.mark_blocked(&id);
+        }
+        let _permit = state.extract_governor.acquire();
+        if !background {
+            state.ladder_foreground.clear_blocked(&id);
+        }
+        if cancel_run.load(Ordering::Relaxed) {
+            return Err(ytdlp::CANCELLED.to_string());
+        }
+        // One immediate retry for a fast failure: a transient network or
+        // CDN rejection kills a yt-dlp run in well under a second, while a
+        // genuinely unplayable video fails slow (or times out at 45 s).
+        // Retrying only the fast kind turns a transient failure into a
+        // slightly longer wait instead of an error screen — and never
+        // doubles the wait on the slow kind. The governor permit is held
+        // across the retry, so the machine never sees extra concurrency.
+        let attempt_started = Instant::now();
+        let info = match ytdlp::extract(&ytdlp, &id, &cancel_run) {
+            Ok(info) => info,
+            Err(e) => {
+                if cancel_run.load(Ordering::Relaxed)
+                    || e == ytdlp::CANCELLED
+                    || attempt_started.elapsed() >= Duration::from_secs(8)
+                {
+                    return Err(e);
+                }
+                eprintln!("[indio] ladder {id} retrying after a fast failure: {e}");
+                std::thread::sleep(Duration::from_millis(400));
+                if cancel_run.load(Ordering::Relaxed) {
+                    return Err(ytdlp::CANCELLED.to_string());
+                }
+                ytdlp::extract(&ytdlp, &id, &cancel_run)?
+            }
+        };
         let ladder = ytdlp::ladder(&info);
         if ladder.options.is_empty() && !ladder.is_live {
             return Err("This video has no downloadable stream without ads".to_string());
@@ -518,13 +739,28 @@ fn ladder_for(state: &AppState, video_id: &str, force: bool) -> Result<QualityLa
         state.stream_misses.forget(&id);
         Ok(ladder)
     });
+    let cancelled = matches!(&outcome, Err(e) if e == ytdlp::CANCELLED);
     eprintln!(
         "[indio] ladder {video_id} {} in {:.1}s{}",
-        if outcome.is_ok() { "ok" } else { "failed" },
+        if outcome.is_ok() {
+            "ok"
+        } else if cancelled {
+            "cancelled"
+        } else {
+            "failed"
+        },
         started.elapsed().as_secs_f64(),
         if sharing { " (shared run)" } else { "" }
     );
-    if outcome.is_err() {
+    state.extract_cancels.clear(video_id, &cancel);
+    if background {
+        if let Ok(ladder) = &outcome {
+            prefetch_starts(state, video_id, ladder);
+        }
+    }
+    // A cancelled run says nothing about the video — the viewer just left.
+    // Remembering it as a miss would fail their next click on it instantly.
+    if outcome.is_err() && !cancelled {
         state.stream_misses.remember(video_id, now_ms());
     }
     outcome
@@ -532,23 +768,28 @@ fn ladder_for(state: &AppState, video_id: &str, force: bool) -> Result<QualityLa
 
 #[tauri::command]
 pub async fn qualities(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     video_id: String,
     force: Option<bool>,
 ) -> Result<Value, String> {
-    let ladder = ladder_for(&state, &video_id, force.unwrap_or(false))?;
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+    let ladder = ladder_for(&state, &video_id, force.unwrap_or(false), false)?;
     Ok(json!({ "qualities": ladder }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// "These videos are on screen." The page says which, and the shell decides
 /// whether now is a good moment to look at them. Answering a click instantly is
 /// worth a background yt-dlp run; making that click *slower* is not, so the
-/// work is queued, one at a time, and always yields to anything the viewer is
-/// actually waiting for.
+/// work is queued, at most two runs at a time, and always yields — in-flight
+/// warm-ups are cancelled outright — to anything the viewer is waiting for.
 #[tauri::command]
-pub async fn warm_streams(
+pub fn warm_streams(
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     video_ids: Vec<String>,
 ) -> Result<Value, String> {
     let ids: Vec<String> = video_ids.into_iter().filter(|id| !id.is_empty()).collect();
@@ -566,11 +807,20 @@ pub async fn warm_streams(
 /// Rest between background lookups. Each yt-dlp run already takes seconds, so a
 /// short gap is enough to keep the CPU free for the lookup the viewer is
 /// actually waiting on; the old 1.2 s pause just delayed the stream they were
-/// about to click. The page only warms two videos now (see warmStreams.ts).
+/// about to click. The page warms its first screenful now (see warmStreams.ts).
+/// Two drainers run side by side — but only while no foreground demand is
+/// registered, and both stop at once when a click queues behind them.
 const WARM_GAP: Duration = Duration::from_millis(500);
 
+/// How long after a foreground ladder request the drainers stay quiet.
+/// A click whose ladder was cached is done asking in a blink, but its
+/// first frames still have to decode — and two yt-dlp processes saturating
+/// the CPU stretch that from ~1.5 s to ~5.5 s (measured). Warm-ups resume
+/// once the startup settles; they are for the *next* click.
+const FOREGROUND_QUIET_MS: u64 = 2_500;
+
 fn drain_warm(app: tauri::AppHandle) {
-    let state = app.state::<AppState>();
+    let state = app.state::<Arc<AppState>>();
     let mut settled = false;
     loop {
         let Some(video_id) = state.warm.next() else {
@@ -587,20 +837,55 @@ fn drain_warm(app: tauri::AppHandle) {
             std::thread::sleep(WARM_GAP);
             settled = true;
         }
-        if state.ladder_flight.active() > 0 {
-            // The viewer is waiting on a resolution of their own; go round
-            // again later instead of competing with it.
+        // The viewer is personally waiting on another video (a click, or a
+        // hover about to become one), or was within the last moments: go
+        // round again later instead of competing with its startup. Their
+        // click on THIS video is the exception — the warm-up below becomes
+        // the run they share.
+        if state
+            .ladder_foreground
+            .demand_excluding(&video_id, now_ms(), FOREGROUND_QUIET_MS)
+        {
             state.warm.requeue(&video_id);
             std::thread::sleep(WARM_GAP);
             continue;
         }
-        match ladder_for(&state, &video_id, false) {
+        // While this warm-up runs, watch for a foreground extraction that
+        // ends up queued behind it on the governor. Background work must
+        // never delay a click: stop this run (its yt-dlp dies within a
+        // tick) and let the click take the slot.
+        let done = Arc::new(AtomicBool::new(false));
+        {
+            let shared = (*state).clone();
+            let done = Arc::clone(&done);
+            let watched_id = video_id.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    if shared
+                        .ladder_foreground
+                        .demand_excluding(&watched_id, now_ms(), FOREGROUND_QUIET_MS)
+                    {
+                        shared.extract_cancels.cancel(&watched_id);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+            });
+        }
+        match ladder_for(&state, &video_id, false, true) {
             Ok(_) => eprintln!("[indio] warmed {video_id} in the background"),
+            // Preempted for a click: not a failure of this video (the miss
+            // cache is told nothing). Back to the front of the queue; the
+            // foreground check above resumes it once things settle.
+            Err(e) if e == ytdlp::CANCELLED => {
+                state.warm.requeue(&video_id);
+            }
             // A video that cannot be resolved is not worth trying again right
             // now; the miss cache says so for a minute, so drop it from the
             // queue rather than spinning on it.
             Err(e) => eprintln!("[indio] warm {video_id} skipped: {e}"),
         }
+        done.store(true, Ordering::Relaxed);
         std::thread::sleep(WARM_GAP);
     }
 }
@@ -687,12 +972,14 @@ fn proxy_token(state: &AppState, url: &str, video_id: &str, role: &str, height: 
 
 #[tauri::command]
 pub async fn play_url(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     video_id: String,
     height: Option<i64>,
     fps: Option<i64>,
 ) -> Result<Value, String> {
-    let ladder = ladder_for(&state, &video_id, false)?;
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+    let ladder = ladder_for(&state, &video_id, false, false)?;
     if ladder.is_live {
         return Err("Live videos are not playable on desktop yet".to_string());
     }
@@ -719,15 +1006,111 @@ pub async fn play_url(
         "videoCodec": picked.video_codec,
         "audioCodec": picked.audio_codec,
     }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// A fresh CDN URL for a token whose signed URL the CDN rejected (expired,
+/// or invalidated by an address change): re-extract the ladder ignoring the
+/// caches and pick the same track the token was minted for. Foreground by
+/// design — a viewer is watching this video right now, so warm-ups must
+/// yield to it. The proxy calls this on the rejected range's own connection
+/// thread and retries the range with the answer; None leaves the rejection
+/// to reach the player, whose own recovery (one fresh-ladder retry, then
+/// the Retry button) remains the backstop.
+pub fn refresh_entry_url(state: &AppState, entry: &TokenEntry) -> Option<String> {
+    let video_id = entry.video_id.as_deref()?;
+    let ladder = ladder_for(state, video_id, true, false).ok()?;
+    if ladder.is_live {
+        return None;
+    }
+    let picked = pick_tracks(&ladder, entry.height, None).ok()?;
+    let picked_url = match entry.role.as_deref() {
+        Some("audio") => picked.audio,
+        _ => Some(picked.url),
+    };
+    let picked_url = picked_url?;
+    // A refresh that hands back the URL the CDN just rejected changes
+    // nothing — spare the retry, which could only fail the same way. This
+    // happens when the forced run joined a warm-up flight that returned
+    // the cached ladder instead of extracting; the player's own recovery
+    // (a forced run of its own, by then the flight leader) still follows.
+    if picked_url == entry.url {
+        return None;
+    }
+    Some(picked_url)
+}
+
+/// How much of each track's start a background warm-up downloads ahead of
+/// the click. The video window covers the player's head request and first
+/// media segment at up to 1080p (a 1080p60 first segment measured ~4.5 MB,
+/// so 6 MB covers it with margin; a rare larger first segment simply falls
+/// back to a warm-pool fetch); the audio window covers its first segments.
+/// The proxy slices the player's exact sub-windows out of these, so a
+/// click on a warmed card makes no network request at all until it is
+/// already playing.
+const VIDEO_PREFETCH_BYTES: u64 = 6 * 1024 * 1024;
+const AUDIO_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Warm the proxy's range cache with the start of each track of the
+/// rendition a click on this video would play (the saved default quality,
+/// else the ladder's Auto rung): the player's first fetches then come from
+/// memory instead of costing a cold TLS handshake and a network round trip
+/// each — measured ~600 ms of the click-to-first-frame time for the heads
+/// alone, more for the first segment behind them. Background only — on
+/// the click path itself the player already fetches these, and racing it
+/// would only duplicate the traffic.
+fn prefetch_starts(state: &AppState, _video_id: &str, ladder: &QualityLadder) {
+    if ladder.is_live {
+        return;
+    }
+    let (height, fps) = {
+        let settings = state
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            settings.get("defaultQuality").and_then(Value::as_i64),
+            settings.get("defaultQualityFps").and_then(Value::as_i64),
+        )
+    };
+    let Ok(picked) = pick_tracks(ladder, height, fps) else {
+        return;
+    };
+    let mut jobs: Vec<(String, u64)> = vec![(picked.url, VIDEO_PREFETCH_BYTES - 1)];
+    if let Some(audio) = picked.audio {
+        jobs.push((audio, AUDIO_PREFETCH_BYTES - 1));
+    }
+    // Both tracks in parallel, like the player asks.
+    std::thread::scope(|scope| {
+        for (url, end) in &jobs {
+            scope.spawn(|| {
+                state.proxy.prefetch_range(url, 0, *end);
+            });
+        }
+    });
+}
+
+/// The viewer picked another video (or left the page): stop resolving this
+/// one's streams now. The running extraction polls the flag and kills yt-dlp
+/// within a tick; its callers get `cancelled`, which the player already
+/// ignores for videos it has moved past. Fire-and-forget from the renderer.
+#[tauri::command]
+pub fn ladder_cancel(state: State<'_, Arc<AppState>>, video_id: String) -> Result<Value, String> {
+    state.extract_cancels.cancel(&video_id);
+    Ok(json!({ "cancelled": true }))
 }
 
 #[tauri::command]
 pub async fn subtitle_url(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     video_id: String,
     lang: Option<String>,
 ) -> Result<Value, String> {
-    let ladder = ladder_for(&state, &video_id, false)?;
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+    let ladder = ladder_for(&state, &video_id, false, false)?;
     let wanted = lang.unwrap_or_default().to_lowercase();
     let mut track = ladder
         .subtitles
@@ -761,10 +1144,13 @@ pub async fn subtitle_url(
     Ok(json!({
         "url": format!("http://127.0.0.1:{}/subs?t={token}&ext=1", state.proxy_port)
     }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn local_url(state: State<'_, AppState>, file: String) -> Result<Value, String> {
+pub fn local_url(state: State<'_, Arc<AppState>>, file: String) -> Result<Value, String> {
     Ok(json!({
         "url": format!(
             "http://127.0.0.1:{}/file?p={}",
@@ -775,23 +1161,25 @@ pub async fn local_url(state: State<'_, AppState>, file: String) -> Result<Value
 }
 
 #[tauri::command]
-pub async fn ffmpeg(state: State<'_, AppState>) -> Result<Value, String> {
+pub fn ffmpeg(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     Ok(json!({ "available": ytdlp::ffmpeg_available(state.ffmpeg.as_ref()) }))
 }
 
 // ---- misc --------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn app_version() -> Result<Value, String> {
+pub fn app_version() -> Result<Value, String> {
     Ok(json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
 #[tauri::command]
 pub async fn sponsor_segments(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     video_id: String,
     categories: Option<Vec<String>>,
 ) -> Result<Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
     let valid = !video_id.is_empty()
         && video_id.len() >= 6
         && video_id
@@ -844,6 +1232,9 @@ pub async fn sponsor_segments(
     const SB_CACHE_MAX: usize = 96;
     crate::stream_cache::trim_to_newest(&mut cache, SB_CACHE_MAX);
     Ok(json!({ "data": data }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn url_encode(value: &str) -> String {
@@ -864,6 +1255,34 @@ mod tests {
     use super::*;
     use indio_core::quality::build_qualities;
     use serde_json::json;
+
+    #[test]
+    fn a_cache_hit_refreshes_the_entry_so_warming_cannot_evict_it() {
+        // The cache evicts oldest-first. A ladder the viewer keeps coming
+        // back to (the top of the feed) must survive a long scroll that
+        // warms dozens of other cards behind it.
+        let ladder = build_qualities(&json!({
+            "id": "top", "title": "Top", "duration": 10,
+            "formats": [{ "height": 720, "vcodec": "avc1", "acodec": "none", "url": "https://cdn/v" },
+                        { "vcodec": "none", "acodec": "mp4a", "url": "https://cdn/a" }]
+        }));
+        let mut cache: std::collections::HashMap<String, (u64, QualityLadder)> =
+            std::collections::HashMap::new();
+        cache.insert("top".to_string(), (1_000, ladder.clone()));
+        cache.insert("deep".to_string(), (2_000, ladder));
+        let fresh_ttl = STREAM_TTL.as_millis() as u64;
+        // Just inside the TTL the hit lands and touches the timestamp.
+        let hit_at = 1_000 + fresh_ttl - 1;
+        assert!(touch_ladder(&mut cache, "top", hit_at).is_some());
+        assert_eq!(cache["top"].0, hit_at, "the hit refreshed recency");
+        // ...so at an age that would have expired the untouched entry, the
+        // touched one is still the eviction survivor.
+        let later = hit_at + fresh_ttl - 1;
+        assert!(touch_ladder(&mut cache, "top", later).is_some());
+        // Untouched and stale: deep's own age has passed the TTL by now.
+        assert!(touch_ladder(&mut cache, "deep", later).is_none());
+        assert!(touch_ladder(&mut cache, "absent", later).is_none());
+    }
 
     /// A trimmed `yt-dlp --dump-single-json` document: one muxed 360p rung, a
     /// split 720p rung, a 1080p60 video-only rung and one audio track.

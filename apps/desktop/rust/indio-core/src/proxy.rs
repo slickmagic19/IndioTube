@@ -9,7 +9,7 @@
 //! Upstream HTTP is behind the [`Upstream`] trait so routing, caching, range
 //! handling and caption conversion are all testable without a network.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,11 +20,15 @@ use std::time::{Duration, Instant};
 
 use crate::range::ByteRange;
 
-// The range cache exists to absorb the player's back-and-forth around a seek,
-// not to archive the video: 30 s of a 4K stream is only a handful of
-// megabytes. Holding 96 MB of entries kept every byte of several videos alive
-// at once, which is exactly the memory the cache was supposed to save.
-pub const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+// The range cache exists to absorb the player's back-and-forth around a seek
+// and to hold the prefetched start of the tracks on screen, not to archive
+// whole videos: 30 s of a 4K stream is only a handful of megabytes, and a
+// prefetched start is one 6 MB video window plus a 2 MB audio window. 64 MB
+// holds a screenful of those starts plus the seek windows of the video
+// actually playing, evicting least-recently-used first; the old 96 MB kept
+// every byte of several videos alive at once, which is exactly the memory
+// the cache was supposed to save.
+pub const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const CACHE_MAX_ENTRY: usize = 8 * 1024 * 1024;
 pub const TOKENS_MAX: usize = 400;
 
@@ -51,6 +55,17 @@ pub struct CachedResponse {
     /// Shared with the response being written. Serving a cache hit used to
     /// clone the whole body, doubling the bytes held for every seek.
     pub body: Arc<Vec<u8>>,
+    /// The upstream file this window came from.
+    pub url: String,
+    /// The byte window of that file this body holds, both ends inclusive.
+    /// A later request for any sub-window is sliced out of this entry
+    /// instead of going back to the network: one prefetched start of a
+    /// track answers the head request, the first segment and the next
+    /// chunk alike.
+    pub range_start: u64,
+    pub range_end: u64,
+    /// The file's total size, when the upstream answer carried one.
+    pub total: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -314,6 +329,10 @@ fn ttml_clock(value: &str) -> String {
 
 struct CacheInner {
     map: HashMap<String, CachedResponse>,
+    /// Recency order, oldest first: the front is the eviction victim.
+    /// Evicting by HashMap iteration order made the victim arbitrary — a
+    /// playing video's window could go while a dead warm-up's start stayed.
+    order: VecDeque<String>,
     bytes: usize,
 }
 
@@ -328,6 +347,9 @@ pub struct Proxy<U: Upstream> {
     download_dir: Arc<Mutex<PathBuf>>,
     tokens: Mutex<HashMap<String, TokenEntry>>,
     cache: Mutex<CacheInner>,
+    /// Optional shell callback that resolves a fresh CDN URL for a token
+    /// whose signed URL was rejected (see `proxy_stream`).
+    refresher: Mutex<Option<Arc<dyn Fn(&TokenEntry) -> Option<String> + Send + Sync>>>,
     cache_max_bytes: usize,
     cache_max_entry: usize,
     tokens_max: usize,
@@ -336,6 +358,61 @@ pub struct Proxy<U: Upstream> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `bytes=<start>-<end>` → (start, end). Suffix and open-ended ranges are
+/// not windows the cache can reason about and return None.
+fn parse_bounded_range(header: &str) -> Option<(u64, u64)> {
+    let inner = header.trim().strip_prefix("bytes=")?;
+    let (start, end) = inner.split_once('-')?;
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+}
+
+/// The byte window an upstream answer actually holds: (start, end inclusive,
+/// total size). A 206 says so in its Content-Range; a 200 is the whole file;
+/// anything else falls back to what was asked for, total unknown.
+fn response_window(
+    status: u16,
+    content_range: &Option<String>,
+    body_len: usize,
+    requested: Option<(u64, u64)>,
+) -> (u64, u64, Option<u64>) {
+    if status == 206 {
+        if let Some(cr) = content_range {
+            if let Some((range, total)) = cr.strip_prefix("bytes ").and_then(|s| s.split_once('/')) {
+                if let Some((s, e)) = range.split_once('-') {
+                    if let (Ok(s), Ok(e)) = (s.trim().parse(), e.trim().parse()) {
+                        return (s, e, total.trim().parse().ok());
+                    }
+                }
+            }
+        }
+        if let Some((s, e)) = requested {
+            return (s, e, None);
+        }
+    }
+    (0, body_len.saturating_sub(1) as u64, Some(body_len as u64))
+}
+
+/// Mark `key` as the most recently used cache entry.
+fn touch_order(cache: &mut CacheInner, key: &str) {
+    if let Some(pos) = cache.order.iter().position(|k| k == key) {
+        cache.order.remove(pos);
+    }
+    cache.order.push_back(key.to_string());
+}
+
+/// The cache key of an entry holding `[start, end]` of `url` whole, if one
+/// is cached. Shared by slice hits and by the prefetch skip check.
+fn find_containing(cache: &CacheInner, url: &str, start: u64, end: u64) -> Option<String> {
+    cache
+        .map
+        .keys()
+        .find(|k| {
+            let e = &cache.map[*k];
+            e.url == url && e.range_start <= start && end <= e.range_end
+        })
+        .cloned()
 }
 
 impl<U: Upstream> Proxy<U> {
@@ -350,8 +427,10 @@ impl<U: Upstream> Proxy<U> {
             tokens: Mutex::new(HashMap::new()),
             cache: Mutex::new(CacheInner {
                 map: HashMap::new(),
+                order: VecDeque::new(),
                 bytes: 0,
             }),
+            refresher: Mutex::new(None),
             cache_max_bytes: CACHE_MAX_BYTES,
             cache_max_entry: CACHE_MAX_ENTRY,
             tokens_max: TOKENS_MAX,
@@ -366,6 +445,17 @@ impl<U: Upstream> Proxy<U> {
 
     pub fn set_download_dir(&self, dir: PathBuf) {
         *lock(&self.download_dir) = dir;
+    }
+
+    /// Wire the shell's URL refresher: given a token whose CDN URL was
+    /// rejected, it resolves a fresh one for the same track. Set once at
+    /// startup; interior mutability because the accept loop thread may
+    /// already be serving by then.
+    pub fn set_refresher(
+        &self,
+        refresher: Arc<dyn Fn(&TokenEntry) -> Option<String> + Send + Sync>,
+    ) {
+        *lock(&self.refresher) = Some(refresher);
     }
 
     pub fn with_limits(mut self, max_bytes: usize, max_entry: usize, tokens_max: usize) -> Self {
@@ -414,9 +504,43 @@ impl<U: Upstream> Proxy<U> {
 
     fn cache_get(&self, key: &str) -> Option<CachedResponse> {
         let mut cache = lock(&self.cache);
-        let hit = cache.map.remove(key)?;
-        cache.map.insert(key.to_string(), hit.clone());
+        let hit = cache.map.get(key)?.clone();
+        touch_order(&mut cache, key);
         Some(hit)
+    }
+
+    /// The slice of a cached window that answers `[start, end]` of `url`
+    /// exactly, as a 206. The body is a copy (bounded by the entry cap),
+    /// still far cheaper than the network round trip it replaces.
+    fn cache_get_containing(&self, url: &str, start: u64, end: u64) -> Option<CachedResponse> {
+        let mut cache = lock(&self.cache);
+        let key = find_containing(&cache, url, start, end)?;
+        let entry = cache.map.get(&key)?.clone();
+        let from = usize::try_from(start - entry.range_start).ok()?;
+        let to = usize::try_from(end - entry.range_start).ok()? + 1;
+        let body = entry.body.get(from..to)?.to_vec();
+        touch_order(&mut cache, &key);
+        Some(CachedResponse {
+            status: 206,
+            content_type: entry.content_type.clone(),
+            content_range: Some(format!(
+                "bytes {start}-{end}/{}",
+                entry
+                    .total
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "*".to_string())
+            )),
+            body: Arc::new(body),
+            url: entry.url.clone(),
+            range_start: start,
+            range_end: end,
+            total: entry.total,
+        })
+    }
+
+    fn cache_contains(&self, url: &str, start: u64, end: u64) -> bool {
+        let cache = lock(&self.cache);
+        find_containing(&cache, url, start, end).is_some()
     }
 
     fn cache_set(&self, key: String, entry: CachedResponse) {
@@ -426,18 +550,19 @@ impl<U: Upstream> Proxy<U> {
         let mut cache = lock(&self.cache);
         if let Some(prev) = cache.map.remove(&key) {
             cache.bytes = cache.bytes.saturating_sub(prev.body.len());
+            if let Some(pos) = cache.order.iter().position(|k| *k == key) {
+                cache.order.remove(pos);
+            }
         }
         cache.bytes += entry.body.len();
-        cache.map.insert(key, entry);
+        cache.map.insert(key.clone(), entry);
+        cache.order.push_back(key);
         while cache.bytes > self.cache_max_bytes && cache.map.len() > 1 {
-            let oldest = cache.map.keys().next().cloned();
-            match oldest {
-                Some(k) => {
-                    if let Some(gone) = cache.map.remove(&k) {
-                        cache.bytes = cache.bytes.saturating_sub(gone.body.len());
-                    }
-                }
-                None => break,
+            let Some(oldest) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(gone) = cache.map.remove(&oldest) {
+                cache.bytes = cache.bytes.saturating_sub(gone.body.len());
             }
         }
     }
@@ -484,64 +609,141 @@ impl<U: Upstream> Proxy<U> {
         }
     }
 
+    /// Build a player response out of a cached entry, sliced or whole.
+    fn respond_cached(hit: &CachedResponse) -> Response {
+        let mut res = Response {
+            status: hit.status,
+            headers: cors(),
+            body: Arc::clone(&hit.body),
+            file: None,
+        };
+        res = res
+            .with("content-type", &hit.content_type)
+            .with("accept-ranges", "bytes");
+        if let Some(cr) = &hit.content_range {
+            res = res.with("content-range", cr);
+        }
+        let len = res.body.len().to_string();
+        res.with("content-length", &len)
+    }
+
+    /// Build the player response for one upstream answer, caching the body
+    /// when it is a successful window. One allocation, shared by the
+    /// response and the cache — a full body clone here would double every
+    /// uncached range.
+    fn respond_synced(
+        &self,
+        up: UpstreamResponse,
+        url: &str,
+        requested: Option<(u64, u64)>,
+        range_header: &Option<String>,
+    ) -> Response {
+        let (range_start, range_end, total) =
+            response_window(up.status, &up.content_range, up.body.len(), requested);
+        let body = Arc::new(up.body);
+        let mut res = Response {
+            status: up.status,
+            headers: cors(),
+            body: Arc::clone(&body),
+            file: None,
+        };
+        res = res
+            .with("content-type", &up.content_type)
+            .with("accept-ranges", "bytes");
+        if let Some(cr) = &up.content_range {
+            res = res.with("content-range", cr);
+        }
+        let len = res.body.len().to_string();
+        res = res.with("content-length", &len);
+        if up.status == 200 || up.status == 206 {
+            let key = format!("{}|{}", url, range_header.clone().unwrap_or_default());
+            self.cache_set(
+                key,
+                CachedResponse {
+                    status: up.status,
+                    content_type: up.content_type,
+                    content_range: up.content_range,
+                    body,
+                    url: url.to_string(),
+                    range_start,
+                    range_end,
+                    total,
+                },
+            );
+        }
+        res
+    }
+
+    /// Ask the shell for a fresh CDN URL for this token's track: the one on
+    /// file was rejected (expired or invalidated). None when no refresher is
+    /// wired or it could not resolve one — the rejection then reaches the
+    /// player exactly as before.
+    fn refresh_url(&self, entry: &TokenEntry) -> Option<String> {
+        let refresher = lock(&self.refresher).clone()?;
+        refresher(entry)
+    }
+
+    fn update_token_url(&self, token: &str, url: &str) {
+        let mut tokens = lock(&self.tokens);
+        if let Some(e) = tokens.get_mut(token) {
+            e.url = url.to_string();
+            // A token being actively refreshed is not near eviction.
+            e.at = Instant::now();
+        }
+    }
+
     fn proxy_stream(&self, token: &str, range_header: Option<String>) -> Response {
         let Some(entry) = self.token(token) else {
             return Response::new(404, "stale token");
         };
-        let url = entry.url;
+        let mut url = entry.url.clone();
+        let requested = range_header.as_deref().and_then(parse_bounded_range);
         let key = format!("{}|{}", url, range_header.clone().unwrap_or_default());
         if let Some(hit) = self.cache_get(&key) {
-            let mut res = Response {
-                status: hit.status,
-                headers: cors(),
-                body: hit.body,
-                file: None,
-            };
-            res = res
-                .with("content-type", &hit.content_type)
-                .with("accept-ranges", "bytes");
-            if let Some(cr) = &hit.content_range {
-                res = res.with("content-range", cr);
+            return Self::respond_cached(&hit);
+        }
+        // A prefetched start of this track usually covers the exact window
+        // the player is asking for (its head request, its first segment):
+        // slice it out of memory instead of a network round trip.
+        if let Some((start, end)) = requested {
+            if let Some(hit) = self.cache_get_containing(&url, start, end) {
+                return Self::respond_cached(&hit);
             }
-            let len = res.body.len().to_string();
-            return res.with("content-length", &len);
         }
 
         // Three attempts: a transient CDN hiccup should not fail a seek.
+        // A 403/410 is not transient, though — the signed URL itself has
+        // expired — so the first rejection swaps in a freshly resolved URL
+        // (via the shell's refresher) and tries again on the viewer's behalf
+        // instead of failing a stream a re-extraction would save. The
+        // refresher runs on this connection's own thread and holds no proxy
+        // locks (the token entry was cloned above), so playback of the
+        // other track is never stalled by it.
         let mut attempt = 0;
+        let mut refreshed = false;
         let mut last_error = None;
         while attempt < 3 {
             match self.upstream.get(&url, range_header.as_deref()) {
+                Ok(up) if (up.status == 403 || up.status == 410) && !refreshed => {
+                    refreshed = true;
+                    match self.refresh_url(&entry) {
+                        Some(new_url) => {
+                            eprintln!(
+                                "[indio] proxy: stream URL rejected (HTTP {}), refreshed for {}",
+                                up.status,
+                                entry.video_id.as_deref().unwrap_or("?")
+                            );
+                            self.update_token_url(token, &new_url);
+                            url = new_url;
+                            continue;
+                        }
+                        None => {
+                            return self.respond_synced(up, &url, requested, &range_header);
+                        }
+                    }
+                }
                 Ok(up) if up.status < 500 => {
-                    // One allocation, shared by the response and the cache. A
-                    // full body clone here doubled every uncached range.
-                    let body = Arc::new(up.body);
-                    let mut res = Response {
-                        status: up.status,
-                        headers: cors(),
-                        body: Arc::clone(&body),
-                        file: None,
-                    };
-                    res = res
-                        .with("content-type", &up.content_type)
-                        .with("accept-ranges", "bytes");
-                    if let Some(cr) = &up.content_range {
-                        res = res.with("content-range", cr);
-                    }
-                    let len = res.body.len().to_string();
-                    res = res.with("content-length", &len);
-                    if up.status == 200 || up.status == 206 {
-                        self.cache_set(
-                            key,
-                            CachedResponse {
-                                status: up.status,
-                                content_type: up.content_type,
-                                content_range: up.content_range,
-                                body,
-                            },
-                        );
-                    }
-                    return res;
+                    return self.respond_synced(up, &url, requested, &range_header);
                 }
                 Ok(up) => {
                     last_error = Some(format!("upstream HTTP {}", up.status));
@@ -557,6 +759,47 @@ impl<U: Upstream> Proxy<U> {
         // failure as a confusing CORS error instead of a network one.
         Response::new(502, &format!("proxy error: {}", last_error.unwrap_or_default()))
             .with("content-type", "text/plain")
+    }
+
+    /// Warm the range cache for a byte window the player is likely to ask
+    /// for next (the start of each track, whose sub-windows are the head
+    /// and first-segment requests of a click): the upstream fetch happens
+    /// now, in a background thread, so the click itself serves those
+    /// windows from memory and finds a warm connection pool. Deliberately
+    /// token-free — minting tokens for every warmed card would churn the
+    /// bounded token map and could evict the tokens of the video actually
+    /// playing. Returns whether the window is cached afterwards.
+    pub fn prefetch_range(&self, url: &str, start: u64, end: u64) -> bool {
+        let range_header = format!("bytes={start}-{end}");
+        let key = format!("{url}|{range_header}");
+        if self.cache_get(&key).is_some() || self.cache_contains(url, start, end) {
+            return true;
+        }
+        match self.upstream.get(url, Some(&range_header)) {
+            Ok(up) if up.status == 200 || up.status == 206 => {
+                let (range_start, range_end, total) = response_window(
+                    up.status,
+                    &up.content_range,
+                    up.body.len(),
+                    Some((start, end)),
+                );
+                self.cache_set(
+                    key,
+                    CachedResponse {
+                        status: up.status,
+                        content_type: up.content_type,
+                        content_range: up.content_range,
+                        body: Arc::new(up.body),
+                        url: url.to_string(),
+                        range_start,
+                        range_end,
+                        total,
+                    },
+                );
+                true
+            }
+            _ => false,
+        }
     }
 
     fn serve_subtitle(&self, token: &str) -> Response {
@@ -867,7 +1110,7 @@ mod tests {
             self.calls.borrow_mut().push((url.to_string(), range.map(str::to_string)));
             let idx = self.calls.borrow().len();
             if let Some(status) = self.statuses.get(idx - 1) {
-                if *status >= 500 {
+                if *status >= 400 {
                     return Ok(UpstreamResponse {
                         status: *status,
                         content_type: "text/plain".to_string(),
@@ -1271,6 +1514,129 @@ mod tests {
         assert!(seen_cors);
         assert_eq!(body, b"0123456789");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_prefetched_window_is_served_without_a_second_upstream_call() {
+        let upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        let proxy = Proxy::new(upstream, ".");
+        assert!(proxy.prefetch_range("https://cdn.example/media", 0, 9));
+        assert_eq!(proxy.upstream.calls.borrow().len(), 1);
+        // Already cached: asking again costs no upstream call.
+        assert!(proxy.prefetch_range("https://cdn.example/media", 0, 9));
+        assert_eq!(proxy.upstream.calls.borrow().len(), 1);
+        // And a player request for the same window is a cache hit — this is
+        // the whole point: the click never waits on the network for it.
+        let token = proxy.add_token("https://cdn.example/media", entry());
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=0&e=9")));
+        assert_eq!(res.status, 206);
+        assert_eq!(proxy.upstream.calls.borrow().len(), 1);
+    }
+
+    fn entry_for(url: &str) -> TokenEntry {
+        TokenEntry {
+            url: url.to_string(),
+            video_id: Some("vid123".to_string()),
+            role: Some("video".to_string()),
+            height: Some(720),
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_prefetched_window_answers_subrange_requests_by_slicing() {
+        let upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        let proxy = Proxy::new(upstream, ".");
+        assert!(proxy.prefetch_range("https://cdn.example/media", 0, 9));
+        let token = proxy.add_token("https://cdn.example/media", entry());
+        // A sub-window of the prefetched start: sliced, no second fetch.
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=2&e=5")));
+        assert_eq!(res.status, 206);
+        assert_eq!(res.body.as_slice(), b"2345");
+        assert_eq!(res.header("content-range"), Some("bytes 2-5/999"));
+        // The head-shaped request at the very start slices too.
+        let head = proxy.handle(&Request::get(&format!("/r?t={token}&s=0&e=3")));
+        assert_eq!(head.body.as_slice(), b"0123");
+        assert_eq!(proxy.upstream.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_window_only_partly_covered_is_fetched_not_sliced() {
+        let upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        let proxy = Proxy::new(upstream, ".");
+        assert!(proxy.prefetch_range("https://cdn.example/media", 0, 9));
+        let token = proxy.add_token("https://cdn.example/media", entry());
+        // 5..20 sticks out past the cached 0..9: serving a slice would hand
+        // the player bytes labelled as the whole request and corrupt the
+        // stream, so this must go back to the network.
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=5&e=20")));
+        assert_eq!(res.status, 206);
+        assert_eq!(proxy.upstream.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn eviction_takes_the_least_recently_used_window() {
+        let upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        // Two 10-byte windows fit under 25 bytes; pushing a third must evict
+        // the older one that was not touched in between.
+        let proxy = Proxy::new(upstream, ".").with_limits(25, CACHE_MAX_ENTRY, 400);
+        let url = "https://cdn.example/media";
+        assert!(proxy.prefetch_range(url, 0, 9));
+        assert!(proxy.prefetch_range(url, 100, 109));
+        let token = proxy.add_token(url, entry());
+        // Touch the first window so the second is now the oldest.
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=0&e=9")));
+        assert_eq!(res.status, 206);
+        assert!(proxy.prefetch_range(url, 200, 209));
+        let calls = proxy.upstream.calls.borrow().len();
+        // The touched window survived (sliced, no fetch)…
+        let _ = proxy.handle(&Request::get(&format!("/r?t={token}&s=1&e=8")));
+        assert_eq!(proxy.upstream.calls.borrow().len(), calls);
+        // …and the untouched middle one was evicted (miss → fetch).
+        let _ = proxy.handle(&Request::get(&format!("/r?t={token}&s=100&e=105")));
+        assert_eq!(proxy.upstream.calls.borrow().len(), calls + 1);
+    }
+
+    #[test]
+    fn an_expired_url_is_refreshed_and_retried_once() {
+        let mut upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        upstream.statuses = vec![403];
+        let proxy = Proxy::new(upstream, ".");
+        proxy.set_refresher(Arc::new(|entry| {
+            assert_eq!(entry.video_id.as_deref(), Some("vid123"));
+            assert_eq!(entry.role.as_deref(), Some("video"));
+            assert_eq!(entry.height, Some(720));
+            Some("https://cdn.example/refreshed".to_string())
+        }));
+        let token = proxy.add_token("https://cdn.example/stale", entry_for("https://cdn.example/stale"));
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=0&e=9")));
+        assert_eq!(res.status, 206);
+        assert_eq!(res.body.as_slice(), b"0123456789");
+        assert_eq!(proxy.upstream.calls.borrow().len(), 2);
+        assert_eq!(proxy.upstream.calls.borrow()[1].0, "https://cdn.example/refreshed");
+        // The token now points at the fresh URL for later ranges too.
+        assert_eq!(proxy.token(&token).unwrap().url, "https://cdn.example/refreshed");
+    }
+
+    #[test]
+    fn a_rejection_without_a_working_refresher_reaches_the_player() {
+        let mut upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        upstream.statuses = vec![403];
+        let proxy = Proxy::new(upstream, ".");
+        let token = proxy.add_token("https://cdn.example/stale", entry_for("https://cdn.example/stale"));
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=0&e=9")));
+        assert_eq!(res.status, 403);
+        assert_eq!(proxy.upstream.calls.borrow().len(), 1);
+
+        // A refresher that cannot answer changes nothing.
+        let mut upstream = FakeUpstream::new(b"0123456789", "video/mp4");
+        upstream.statuses = vec![403];
+        let proxy = Proxy::new(upstream, ".");
+        proxy.set_refresher(Arc::new(|_| None));
+        let token = proxy.add_token("https://cdn.example/stale", entry_for("https://cdn.example/stale"));
+        let res = proxy.handle(&Request::get(&format!("/r?t={token}&s=0&e=9")));
+        assert_eq!(res.status, 403);
+        assert_eq!(proxy.upstream.calls.borrow().len(), 1);
     }
 
     #[test]

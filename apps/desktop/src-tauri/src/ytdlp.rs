@@ -4,7 +4,13 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// The error an extraction returns when the viewer moved on mid-run and the
+/// shell killed yt-dlp on purpose. Callers must not treat it as a failure of
+/// the video (no miss is remembered) — it says nothing about the video.
+pub const CANCELLED: &str = "cancelled";
 
 use indio_core::quality::{build_qualities, QualityLadder};
 use serde_json::Value;
@@ -86,7 +92,10 @@ pub fn ffmpeg_available(ffmpeg: Option<&PathBuf>) -> bool {
 }
 
 /// `--dump-single-json` with bounded retries, mirroring the JavaScript flags.
-pub fn extract(ytdlp: &PathBuf, video_id: &str) -> Result<Value, String> {
+/// `cancel` is polled beside the deadline: when it flips, yt-dlp is killed
+/// at once and `CANCELLED` comes back, so an abandoned click costs a tick
+/// instead of up to 45 s of CPU.
+pub fn extract(ytdlp: &PathBuf, video_id: &str, cancel: &AtomicBool) -> Result<Value, String> {
     let mut command = Command::new(ytdlp);
     command
         .args([
@@ -117,23 +126,36 @@ pub fn extract(ytdlp: &PathBuf, video_id: &str) -> Result<Value, String> {
         .spawn()
         .map_err(|e| format!("could not start yt-dlp: {e}"))?;
     let stdout = child.stdout.take().ok_or("yt-dlp produced no output")?;
-    // Read on a thread: the JSON is far larger than a pipe buffer, so waiting
-    // for exit before reading would deadlock.
+    let stderr = child.stderr.take().ok_or("yt-dlp produced no output")?;
+    // Read on threads: the JSON is far larger than a pipe buffer, so waiting
+    // for exit before reading would deadlock — and stderr needs draining too,
+    // or a chatty failure fills its pipe and hangs until the deadline below.
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = std::io::BufReader::new(stdout).read_to_string(&mut text);
         text
     });
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::BufReader::new(stderr).read_to_string(&mut text);
+        text
+    });
 
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut timed_out = false;
+    let mut cancelled = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    kill_tree(&mut child);
+                    break;
+                }
                 if Instant::now() > deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -143,12 +165,31 @@ pub fn extract(ytdlp: &PathBuf, video_id: &str) -> Result<Value, String> {
     }
     let _ = child.wait();
     let text = reader.join().unwrap_or_default();
+    let err_text = err_reader.join().unwrap_or_default();
+    if cancelled {
+        return Err(CANCELLED.to_string());
+    }
     if timed_out {
         return Err("yt-dlp timed out".to_string());
     }
 
     // Some builds print warnings before the JSON document.
-    let brace = text.find('{').ok_or("yt-dlp returned no metadata")?;
+    let Some(brace) = text.find('{') else {
+        // No JSON at all: yt-dlp explained itself on stderr (members-only,
+        // private, bot-walled...). Surface its last line — it is the only
+        // diagnostic a dead extraction leaves behind.
+        let last = err_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .last()
+            .unwrap_or("");
+        return Err(if last.is_empty() {
+            "yt-dlp returned no metadata".to_string()
+        } else {
+            format!("yt-dlp returned no metadata: {last}")
+        });
+    };
     let info: Value = serde_json::from_str(&text[brace..])
         .map_err(|e| format!("could not read stream metadata ({e})"))?;
     let unavailable = info
@@ -160,6 +201,28 @@ pub fn extract(ytdlp: &PathBuf, video_id: &str) -> Result<Value, String> {
         return Err("Video unavailable (private, deleted or region-blocked)".to_string());
     }
     Ok(info)
+}
+
+/// Stop yt-dlp *and its children*. The frozen sidecar is a PyInstaller
+/// onefile: the process we spawn boots a second yt-dlp.exe (the real
+/// interpreter) and waits on it. Killing only the parent leaves that child
+/// orphaned and burning CPU to the end of its extraction — measured
+/// keeping a cancelled warm-up's machine cost alive for ~10 s after the
+/// log said "cancelled". `taskkill /T` takes the whole tree.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 pub fn ladder(info: &Value) -> QualityLadder {

@@ -30,7 +30,9 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::downloads::Downloads;
-use crate::extract::{MissCache, Prefetch, SingleFlight};
+use crate::extract::{
+    CancelRegistry, ExtractGovernor, ForegroundRegistry, MissCache, Prefetch, SingleFlight,
+};
 use crate::http::{UreqTransport, UreqUpstream};
 use crate::library::Library;
 use crate::local_feed::{LocalFeed, TubeFactory};
@@ -58,6 +60,15 @@ pub struct AppState {
     pub ladder_flight: SingleFlight<QualityLadder>,
     /// Videos yt-dlp just refused, so a second ask does not wait all over again.
     pub stream_misses: MissCache,
+    /// At most two yt-dlp extractions at once, whoever asked — panic-clicking
+    /// must not bury the machine in sidecars (see extract.rs).
+    pub extract_governor: ExtractGovernor,
+    /// `ladder_cancel` flips these; a running extraction kills yt-dlp within
+    /// a tick instead of letting an abandoned click burn CPU to the deadline.
+    pub extract_cancels: CancelRegistry,
+    /// Videos the viewer is personally waiting on (see `extract.rs`):
+    /// background warm-ups yield and are preempted for these.
+    pub ladder_foreground: ForegroundRegistry,
     /// The videos the UI has just shown, waiting for a quiet moment to have
     /// their streams resolved.
     pub warm: Prefetch,
@@ -210,7 +221,7 @@ fn emit_to(app: &AppHandle, event: &str) -> impl Fn(Value) + Send + Sync + 'stat
 }
 
 #[tauri::command]
-async fn settings_get(state: State<'_, AppState>) -> Result<Value, String> {
+async fn settings_get(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     let settings = state
         .settings
         .lock()
@@ -221,7 +232,7 @@ async fn settings_get(state: State<'_, AppState>) -> Result<Value, String> {
 
 #[tauri::command]
 async fn settings_set(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     downloads: State<'_, DownloadsState>,
     patch: Value,
 ) -> Result<Value, String> {
@@ -346,7 +357,7 @@ async fn downloads_resume_all(downloads: State<'_, DownloadsState>) -> Result<Va
 #[tauri::command]
 async fn downloads_pick_dir(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: tauri::State<'_, Arc<AppState>>,
     downloads: tauri::State<'_, DownloadsState>,
 ) -> Result<Value, String> {
     use tauri_plugin_dialog::DialogExt;
@@ -452,7 +463,7 @@ async fn win_is_fullscreen(window: tauri::WebviewWindow) -> Result<Value, String
 #[tauri::command]
 async fn win_mini(
     window: tauri::WebviewWindow,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     on: bool,
 ) -> Result<Value, String> {
     let mut prev = state
@@ -522,7 +533,8 @@ fn selftest(state: &AppState, video_id: &str) -> i32 {
             return 1;
         }
     };
-    let info = match ytdlp::extract(ytdlp, video_id) {
+    let never_cancelled = AtomicBool::new(false);
+    let info = match ytdlp::extract(ytdlp, video_id, &never_cancelled) {
         Ok(info) => info,
         Err(e) => {
             println!("[selftest] extract FAILED: {e}");
@@ -661,6 +673,9 @@ fn main() {
         streams_loaded: AtomicBool::new(false),
         ladder_flight: SingleFlight::new(),
         stream_misses: MissCache::new(),
+        extract_governor: ExtractGovernor::new(2),
+        extract_cancels: CancelRegistry::new(),
+        ladder_foreground: ForegroundRegistry::new(),
         warm: Prefetch::default(),
         sb_cache: Mutex::new(HashMap::new()),
         ytdlp: ytdlp.clone(),
@@ -673,6 +688,17 @@ fn main() {
         local_feed: Arc::new(LocalFeed::open(home_mix_path)),
         mini_prev: Mutex::new(None),
     };
+
+    let state = Arc::new(state);
+    {
+        // Expired stream URLs heal themselves: when the CDN rejects a
+        // range, the proxy asks here for a freshly resolved URL for the
+        // same track and retries the range, instead of failing playback.
+        let refresh_state = Arc::clone(&state);
+        state.proxy.set_refresher(Arc::new(move |entry| {
+            commands::refresh_entry_url(&refresh_state, entry)
+        }));
+    }
 
     if let Ok(video) = std::env::var("INDIOTUBE_SELFTEST") {
         let code = selftest(&state, &video);
@@ -699,7 +725,7 @@ fn main() {
                 Arc::new(emit_to(&handle, "lib:changed")),
             ));
             let downloads = Arc::new(Downloads::new(
-                app.state::<AppState>().download_dir.clone(),
+                app.state::<Arc<AppState>>().download_dir.clone(),
                 ytdlp.unwrap_or_else(|| PathBuf::from("yt-dlp")),
                 ffmpeg,
                 queue_path.clone(),
@@ -747,6 +773,7 @@ fn main() {
             commands::qualities,
             commands::warm_streams,
             commands::play_url,
+            commands::ladder_cancel,
             commands::subtitle_url,
             commands::local_url,
             commands::ffmpeg,

@@ -3,8 +3,9 @@
 // Starting a video costs one `yt-dlp` run (measured ~5 s, with occasional
 // 15-25 s stalls), which is what "it takes ages after I click" is. Hovering a
 // card already warms that one video; this hands the whole visible page to the
-// shell, which queues the work, does one at a time and gets out of the way of
-// anything the viewer is actually waiting for. The policy lives in
+// shell, which queues the work, resolves up to two at a time and gets out of
+// the way of anything the viewer is actually waiting for — in-flight warm-ups
+// are cancelled the moment a click queues behind them. The policy lives in
 // `src-tauri/src/commands.rs::warm_streams` because the shell is the only place
 // that can see how busy it is.
 
@@ -26,9 +27,36 @@ export function warmCount(requested: number, lite: boolean): number {
   return Math.max(0, requested);
 }
 
+/**
+ * Remember that a hover-warm was spent on `videoId`, keeping the set an
+ * LRU of the most recent `max` attempts. Returns true when the caller
+ * should actually warm (the video was not already in the budget).
+ *
+ * The budget this replaces was a plain cap: once four different cards had
+ * been hovered in a session, `size >= 4` stayed true forever and hover
+ * warming silently stopped working for the rest of the run — including
+ * for the videos the viewer eventually clicked.
+ */
+export function rememberPrefetched(seen: Set<string>, videoId: string, max: number): boolean {
+  if (max <= 0) return false;
+  if (seen.has(videoId)) {
+    // Refresh recency so a re-hovered favourite is not evicted first.
+    seen.delete(videoId);
+    seen.add(videoId);
+    return false;
+  }
+  seen.add(videoId);
+  while (seen.size > max) {
+    const oldest = seen.values().next().value;
+    if (oldest === undefined) break;
+    seen.delete(oldest);
+  }
+  return true;
+}
+
 export function warmPage(
   videos: { videoId: string; isLive?: boolean; membersOnly?: boolean }[],
-  count = 2,
+  count = 6,
 ): number {
   const budget = warmCount(count, perfLite());
   if (budget <= 0) return 0;

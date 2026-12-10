@@ -10,6 +10,7 @@ import { useApp } from '../store';
 import { audioSyncAction } from './syncLogic';
 import { canUseMse, useMseSource, type MseSource } from './mse';
 import { releasePlayback } from './mediaLifecycle';
+import { resolvePlayTarget } from './qualityPick';
 import { useBlackFrameWatchdog } from './frameWatchdog';
 import {
   CONTROLS_HIDE_DELAY_AFTER_LEAVE_MS, CONTROLS_HIDE_DELAY_MS,
@@ -330,18 +331,28 @@ export function Player(props: PlayerProps) {
       setLoading(false);
       return;
     }
-    const target = height ?? settings?.defaultQuality ?? null;
-    const targetFps = height === null ? null : (fps ?? settings?.defaultQualityFps ?? null);
+    // The opening rendition: this session's pick, else the saved default,
+    // else 720p — never the biggest file on offer (see qualityPick.ts).
+    const target = resolvePlayTarget(height, fps, settings);
+    const targetFps = target.fps;
     (async () => {
       try {
         // The ladder and the playable source are independent requests (the
         // shell resolves both from one shared extraction). Asking for them at
-        // the same time removes a whole IPC round trip from the start.
-        const [qualityResult, sourceResult] = await Promise.allSettled([
+        // the same time removes a whole IPC round trip from the start. The
+        // resume position rides along for the same reason: fetched in its
+        // own effect it raced the source apply, and on a warmed/cached
+        // ladder (the fast path) the source usually won — the viewer
+        // silently restarted at 0 instead of where they left off.
+        const [qualityResult, sourceResult, resumeResult] = await Promise.allSettled([
           window.indio.streams.qualities(video.videoId),
-          window.indio.streams.playUrl(video.videoId, target, targetFps),
+          window.indio.streams.playUrl(video.videoId, target.height, targetFps),
+          window.indio.library.op<number>('resumePosition', video.videoId),
         ]);
         if (cancelled) return;
+        resumeRef.current = resumeResult.status === 'fulfilled'
+          ? Number(resumeResult.value) || 0
+          : 0;
         const q = qualityResult.status === 'fulfilled' ? qualityResult.value : null;
         if (q) setQualities(q);
         if (sourceResult.status === 'rejected') throw sourceResult.reason;
@@ -372,7 +383,15 @@ export function Player(props: PlayerProps) {
         // priming the audio track must never look like a frozen player.
       }
     })();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      // The viewer picked another video (or left): this one's extraction is
+      // now pointless. Tell the shell to kill yt-dlp at once — under a click
+      // barrage, abandoned extractions piling up are what made the window
+      // stop answering. Same-video remounts don't reach here (the effect
+      // keys on videoId), so a click back starts a fresh, uncancelled run.
+      window.indio.streams.ladderCancel?.(video.videoId);
+    };
     // height intentionally omitted: the src effect below handles quality swaps
   }, [video.videoId, video.membersOnly, video.isLive]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -422,7 +441,8 @@ export function Player(props: PlayerProps) {
     resumeRef.current = 0;
     window.indio.library.op<number>('noteOpen', video).catch(() => undefined);
     window.indio.library.op<number>('resumePosition', video.videoId)
-      .then((pos) => { if (!cancelled) resumeRef.current = Number(pos) || 0; });
+      .then((pos) => { if (!cancelled) resumeRef.current = Number(pos) || 0; })
+      .catch(() => undefined);
     return () => { cancelled = true; };
   }, [video.videoId]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -476,7 +496,7 @@ export function Player(props: PlayerProps) {
           const targetFps = attempt === 0 ? fps : null;
           const src = await window.indio.streams.playUrl(video.videoId, target, targetFps);
           if (attempt > 0) { setHeight(target); setFps(null); }
-          applySource(src, videoRef.current?.currentTime || 0);
+          applySource(src, videoRef.current?.currentTime || resumeRef.current || 0);
           return;
         } catch {
           // Next rung.
@@ -616,8 +636,15 @@ export function Player(props: PlayerProps) {
     saveSettings({ defaultQuality: h, defaultQualityFps: h === null ? null : f });
     try {
       // A 60 fps rung is its own stream; asking for the frame rate picks it
-      // instead of the cheaper rendition at the same height.
-      const src = await window.indio.streams.playUrl(video.videoId, h, h === null ? null : f);
+      // instead of the cheaper rendition at the same height. The Auto row
+      // (h === null, just saved as the default) opens at the standing
+      // default target — 720p unless a saved default says otherwise.
+      const autoTarget = h === null ? resolvePlayTarget(null, null, null) : null;
+      const src = await window.indio.streams.playUrl(
+        video.videoId,
+        autoTarget ? autoTarget.height : h,
+        autoTarget ? autoTarget.fps : f,
+      );
       const v = videoRef.current;
       const wasPlaying = !!v && !v.paused;
       const t = v?.currentTime || 0;
@@ -1358,7 +1385,7 @@ export function Player(props: PlayerProps) {
                 const q = await window.indio.streams.qualities(video.videoId, true);
                 setQualities(q);
                 const src = await window.indio.streams.playUrl(video.videoId, height, fps);
-                applySource(src);
+                applySource(src, videoRef.current?.currentTime || resumeRef.current || 0);
               } catch (e: any) { setError(String(e?.message || e)); setLoading(false); }
             }}>Retry</button>
           )}

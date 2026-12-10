@@ -112,6 +112,13 @@ if (isTauri && !(window as unknown as { indio?: unknown }).indio) {
         ),
       subtitleUrl: async (videoId: string, lang?: string) =>
         (await go<{ url: string | null }>('subtitle_url', { videoId, lang: lang ?? '' })).url,
+      /** The viewer picked another video: kill this one's in-flight yt-dlp
+       *  now instead of letting it run to completion for nobody. Panic-
+       *  clicking the feed used to stack one extraction per click; this is
+       *  what keeps the shell responsive through a barrage. Never waits. */
+      ladderCancel: (videoId: string) => {
+        if (videoId) void go('ladder_cancel', { videoId }).catch(() => undefined);
+      },
       /** Tell the shell which videos are on screen, so it can have their
        *  streams ready if it gets a quiet moment. Never waits, never fails. */
       warm: (videoIds: string[]) => {
