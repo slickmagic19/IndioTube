@@ -70,3 +70,21 @@ export function warmPage(
     : (window as unknown as { indio?: { streams?: { warm?(ids: string[]): number } } }).indio;
   return indio?.streams?.warm?.(ids) ?? 0;
 }
+
+const hoverSeen = new Set<string>();
+
+/**
+ * Warm one video because the pointer rested on it (the hover signal feed
+ * cards have always used, now shared with rows that are not feed cards —
+ * search results). Goes through `qualities` rather than the warm queue so
+ * the ladder resolves at foreground priority: a hover is a click that has
+ * not happened yet. Budgeted by the same LRU rule as the cards.
+ */
+export function warmHovered(videoId: string): void {
+  if (!videoId || perfLite()) return;
+  if (!rememberPrefetched(hoverSeen, videoId, 32)) return;
+  const indio = typeof window === 'undefined'
+    ? undefined
+    : (window as unknown as { indio?: { streams?: { qualities?(id: string): Promise<unknown> } } }).indio;
+  indio?.streams?.qualities?.(videoId).catch(() => undefined);
+}

@@ -1,9 +1,10 @@
 // Search results with the YouTube filter menu (type / sort / upload date /
 // duration). The filter integers match the Android app's protobuf params.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type { SearchEntry, SearchResults } from '../types';
+import type { SearchEntry, SearchResults, VideoItem } from '../types';
 import { navigate, useRoute } from '../router';
 import { VideoCard, openVideo } from '../components/VideoCard';
+import { warmHovered, warmPage } from '../player/warmStreams';
 import { Avatar, Menu, MenuHead, Thumb } from '../components/ui';
 import { ListSkeleton } from '../components/Skeletons';
 import { SettingsIcon } from '../components/icons';
@@ -51,7 +52,13 @@ export function SearchScreen() {
     setResults(null);
     op('noteSearch', query).catch(() => undefined);
     withSearchRetry(() => window.indio.search(query, filters as any))
-      .then((r) => { if (!cancelled) setResults(r); })
+      .then((r) => {
+        if (cancelled) return;
+        setResults(r);
+        // Warm the first results while the viewer reads them: a click then
+        // starts from a resolved ladder instead of a fresh extraction.
+        warmPage(r.entries.flatMap((e) => (e.kind === 'video' ? [e.video] : [])), 6);
+      })
       .catch((e) => { if (!cancelled) setError(String(e?.message || e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -64,11 +71,16 @@ export function SearchScreen() {
     setMoreError(null);
     setLoadingMore(true);
     withSearchRetry(() => window.indio.searchCont(token))
-      .then((r) => setResults((cur) => cur && ({
-        entries: [...cur.entries, ...r.entries],
-        continuation: r.continuation === cur.continuation ? null : r.continuation,
-        restricted: cur.restricted,
-      })))
+      .then((r) => {
+        // The appended page is tomorrow's clicking: warm its first videos
+        // while the viewer is still reading the first page.
+        warmPage(r.entries.flatMap((e) => (e.kind === 'video' ? [e.video] : [])), 6);
+        setResults((cur) => cur && ({
+          entries: [...cur.entries, ...r.entries],
+          continuation: r.continuation === cur.continuation ? null : r.continuation,
+          restricted: cur.restricted,
+        }));
+      })
       .catch((e) => setMoreError(String(e?.message || e)))
       .finally(() => {
         moreBusy.current = false;
@@ -155,12 +167,44 @@ export function SearchScreen() {
   );
 }
 
-function ResultRow({ entry }: { entry: SearchEntry }) {
-  if (entry.kind === 'video') {
-    // Search videos render as wide rows, like YouTube desktop.
-    const v = entry.video;
-    return (
-      <div className="list-row" style={{ padding: '10px 6px' }} onClick={() => openVideo(v)}>
+// A search video row. It carries the same two warm signals a feed card
+// does — resting in view for a moment, and a hover — because a search
+// result is clicked exactly like a card, and an unwarmed click pays the
+// full extraction wait. (This used to be an inline branch of ResultRow
+// with no warming at all; the row was the slowest door into a video.)
+function SearchVideoRow({ v }: { v: VideoItem }) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const hoverTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || v.isLive || v.membersOnly) return;
+    let timer = 0;
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            io.disconnect();
+            warmPage([v], 1);
+          }, 700);
+        } else {
+          window.clearTimeout(timer);
+        }
+      }
+    }, { threshold: 0.4, rootMargin: '100px' });
+    io.observe(el);
+    return () => { io.disconnect(); window.clearTimeout(timer); };
+  }, [v]);
+  const startHoverWarm = () => {
+    if (v.isLive || v.membersOnly) return;
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => warmHovered(v.videoId), 150);
+  };
+  return (
+      <div ref={rowRef} className="list-row" style={{ padding: '10px 6px' }} onClick={() => openVideo(v)}
+        onMouseEnter={startHoverWarm}
+        onMouseLeave={() => window.clearTimeout(hoverTimer.current)}>
         <div className="thumb" style={{ width: 220, minWidth: 220 }}>
           <Thumb src={v.thumbnail} alt={v.title} live={v.isLive} duration={v.isLive ? undefined : formatDuration(v.durationSec)} members={v.membersOnly} />
         </div>
@@ -187,7 +231,12 @@ function ResultRow({ entry }: { entry: SearchEntry }) {
           <div className="s" style={{ marginTop: 6 }}>{(v as any).descriptionSnippet || ''}</div>
         </div>
       </div>
-    );
+  );
+}
+
+function ResultRow({ entry }: { entry: SearchEntry }) {
+  if (entry.kind === 'video') {
+    return <SearchVideoRow v={entry.video} />;
   }
   if (entry.kind === 'channel') {
     const c = entry.channel;

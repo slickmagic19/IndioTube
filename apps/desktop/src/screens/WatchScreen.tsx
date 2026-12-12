@@ -1,7 +1,7 @@
 // The watch page: the player lives in the persistent playback host and is
 // positioned over the slot below, followed by title/actions, the channel row,
 // description with chapters, comments and the up-next rail.
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { CommentItem, VideoItem, WatchData } from '../types';
 import { formatDuration } from '../types';
 import { navigate } from '../router';
@@ -12,6 +12,7 @@ import { Avatar, Menu, Verified } from '../components/ui';
 import { WatchSkeleton } from '../components/Skeletons';
 import { peekVideo } from '../videoHints';
 import { warmPage } from '../player/warmStreams';
+import { runWatchMetaLoop } from '../watchMetaLogic';
 import { ClockIcon, DownloadIcon, PanelRightIcon, PlaylistIcon, ThumbDownIcon, ThumbUpIcon } from '../components/icons';
 import { PlaylistPicker } from '../components/VideoCard';
 
@@ -27,9 +28,17 @@ export function WatchScreen({ videoId }: { videoId: string }) {
   const [moreRelated, setMoreRelated] = useState(false);
   const [descOpen, setDescOpen] = useState(false);
   const [saveAnchor, setSaveAnchor] = useState<DOMRect | null>(null);
-  // Bumped by "Try again": a failed metadata request is usually a dropped
-  // connection, and re-running the effect is exactly the retry that fixes it.
-  const [attempt, setAttempt] = useState(0);
+  // Bumped by "Retry details": restarts the metadata loop below. A new
+  // video is detected separately (metaVideoRef) so a manual retry never
+  // wipes the card-known layout that is already on screen.
+  const [retryNonce, setRetryNonce] = useState(0);
+  // True once the metadata loop has failed or outlived the display
+  // deadline: the page then shows its degraded layout instead of skeletons.
+  const [failed, setFailed] = useState(false);
+  const metaVideoRef = useRef<string | null>(null);
+  // Metadata attempts currently in flight across loop restarts; a manual
+  // retry while one is running would only double the pressure.
+  const metaInFlightRef = useRef(0);
 
   // The card that was clicked already showed the title, the channel and the
   // length, so the page starts with those instead of a blank skeleton while
@@ -68,29 +77,50 @@ export function WatchScreen({ videoId }: { videoId: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    setWatch(null);
-    setError(null);
-    setComments([]);
-    setRelated([]);
-    setRelatedToken(null);
-    setDescOpen(false);
-    // Hand the video to the shared player straight away (it keeps playing
-    // across routes) and warm the yt-dlp ladder in parallel with the metadata.
-    const stub: VideoItem = peekVideo(videoId) ?? {
-      videoId, title: 'Loading…', durationSec: 0, isLive: false, membersOnly: false,
-      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-    };
-    if (playback.video?.videoId !== videoId) playback.play(stub);
-    window.indio.streams.qualities(videoId).catch(() => undefined);
-    window.indio.watch(videoId)
-      .then((w) => {
-        if (cancelled) return;
+    // A new video resets the page; a retry of the same video must not wipe
+    // the card-known layout it is already showing.
+    if (metaVideoRef.current !== videoId) {
+      metaVideoRef.current = videoId;
+      setWatch(null);
+      setFailed(false);
+      setError(null);
+      setComments([]);
+      setRelated([]);
+      setRelatedToken(null);
+      setDescOpen(false);
+      // Hand the video to the shared player straight away (it keeps playing
+      // across routes) and warm the yt-dlp ladder in parallel with the metadata.
+      const stub: VideoItem = peekVideo(videoId) ?? {
+        videoId, title: 'Loading…', durationSec: 0, isLive: false, membersOnly: false,
+        thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      };
+      if (playback.video?.videoId !== videoId) playback.play(stub);
+      window.indio.streams.qualities(videoId).catch(() => undefined);
+    }
+    // One sequential loop (see watchMetaLogic): attempts never overlap, the
+    // skeleton stands for at most the display deadline, and a failure flips
+    // the page to its degraded card-known layout while retries continue.
+    // The video itself never stops for any of this — it streams from the
+    // clicked card, on a different host than the metadata.
+    void runWatchMetaLoop({
+      task: () => window.indio.watch(videoId),
+      isCancelled: () => cancelled,
+      onAttemptStart: () => { metaInFlightRef.current += 1; },
+      onAttemptEnd: () => { metaInFlightRef.current = Math.max(0, metaInFlightRef.current - 1); },
+      onLoadingTooLong: () => setFailed(true),
+      onFailure: (e) => {
+        setError(String((e as Error)?.message || e));
+        setFailed(true);
+      },
+      onSuccess: (w) => {
+        setFailed(false);
+        setError(null);
         setWatch(w);
         setRelated(w.related);
         setRelatedToken(w.relatedToken || null);
         // The first few up-next videos are what this viewer is likely to
         // play next, so the shell is told to have them ready while they watch.
-        warmPage(w.related, 3);
+        warmPage(w.related, 6);
         const full: VideoItem = {
           videoId,
           title: w.title,
@@ -114,16 +144,10 @@ export function WatchScreen({ videoId }: { videoId: string }) {
             })
             .catch(() => undefined);
         }
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setError(String(e?.message || e));
-        // Do not leave the shared player streaming invisibly behind the error
-        // page when the metadata request failed; "Try again" starts it fresh.
-        playback.close();
-      });
+      },
+    });
     return () => { cancelled = true; };
-  }, [videoId, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [videoId, retryNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const liked = Boolean(lib?.library.liked.some((v) => v.videoId === videoId));
   const later = Boolean(lib?.library.watchLater.some((v) => v.videoId === videoId));
@@ -146,6 +170,8 @@ export function WatchScreen({ videoId }: { videoId: string }) {
       const known = new Set(related.map((v) => v.videoId));
       const fresh = page.related.filter((v) => !known.has(v.videoId));
       if (fresh.length) setRelated((cur) => [...cur, ...fresh]);
+      // The newly appended rows are the next clicks: warm them now.
+      warmPage(fresh, 6);
       const next = page.continuation && page.continuation !== relatedToken ? page.continuation : null;
       setRelatedToken(next);
       if (!next) toast('No more recommendations');
@@ -156,28 +182,135 @@ export function WatchScreen({ videoId }: { videoId: string }) {
     }
   };
 
-  if (error) {
-    return (
-      <div className="state">
-        <div>Couldn't open this video.</div>
-        <div style={{ color: 'var(--text-dim)', maxWidth: 620 }}>{error}</div>
-        <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-          <button onClick={() => setAttempt((n) => n + 1)}>Try again</button>
-          <button className="btn ghost" onClick={() => navigate('/home')}>Back to Home</button>
-        </div>
-      </div>
-    );
-  }
-  if (!watch) {
-    // The player is handed its slot here, not only in the real layout: it can
-    // start streaming (and be seen doing it) while the metadata is still in
-    // flight. The title comes from the card that was clicked.
-    return <WatchSkeleton slotRef={playback.registerSlot} video={video} />;
-  }
+  // Manual retry restarts the metadata loop — unless an attempt is already
+  // in flight, in which case a second request would only add pressure on a
+  // host that is already throttling us.
+  const retryMeta = () => {
+    if (metaInFlightRef.current > 0) return;
+    setRetryNonce((n) => n + 1);
+  };
 
   // The "Up next" rail is toggled from its own header (and from the title row
   // while it is hidden); the choice is remembered across videos and restarts.
   const railHidden = Boolean(settings?.sidebarCollapsed);
+
+  if (!watch && !failed) {
+    // The player is handed its slot here, not only in the real layout: it can
+    // start streaming (and be seen doing it) while the metadata is still in
+    // flight. The title comes from the card that was clicked. This skeleton
+    // stands for at most the display deadline (see watchMetaLogic) — after
+    // that the degraded layout below takes over, whatever the metadata host
+    // is doing.
+    return <WatchSkeleton slotRef={playback.registerSlot} video={video} />;
+  }
+
+  if (!watch) {
+    // Degraded layout: everything the clicked card already knew (title,
+    // channel, counts) plus the working player, while the metadata loop
+    // keeps retrying in the background. There is no error page to strand
+    // the viewer on, whatever YouTube's throttling does.
+    const statsLine = [video.viewsText, video.publishedText].filter(Boolean).join(' • ');
+    return (
+      <div className={`watch-layout${settings?.theater ? ' theater' : ''} ${
+        railHidden ? ' collapsed' : ''
+      }`}>
+        <div className="watch-main">
+          <div className="player-slot" ref={playback.registerSlot} />
+          <div className="watch-title-row">
+            <h1 className="watch-title">{video.title}</h1>
+            {railHidden && (
+              <button className="rail-toggle" onClick={() => saveSettings({ sidebarCollapsed: false })}
+                title="Show related videos" aria-label="Show related videos">
+                <PanelRightIcon size={18} /> Related videos
+              </button>
+            )}
+          </div>
+
+          <div className="watch-bar">
+            <div className="watch-channel" style={{ margin: 0 }}>
+              <div className="avatar" onClick={() => channel.id && navigate(`/channel/${channel.id}`)} style={{ cursor: 'pointer' }}>
+                <Avatar name={channel.name} src={channel.avatar} size={40} />
+              </div>
+              <div>
+                <div className="name" onClick={() => channel.id && navigate(`/channel/${channel.id}`)}>
+                  {channel.name}
+                  {channel.verified ? <Verified size={13} /> : null}
+                </div>
+                <div className="subs">{statsLine}</div>
+              </div>
+              {channel.id && (
+                <button
+                  className={`pill${subscribed ? ' subbed' : ''}`}
+                  style={{ marginLeft: 14 }}
+                  onClick={() => {
+                    if (subscribed) op('unsubscribe', channel.id);
+                    else op('subscribe', { channelId: channel.id, name: channel.name, avatar: channel.avatar });
+                  }}
+                >
+                  {subscribed ? 'Subscribed' : 'Subscribe'}
+                </button>
+              )}
+            </div>
+
+            <div className="pill-row">
+              <div className="pill split">
+                <button onClick={() => op('toggleLike', video).then(() => toast(liked ? 'Removed from Liked' : 'Liked'))}>
+                  <ThumbUpIcon size={18} /> {liked ? 'Liked' : 'Like'}
+                </button>
+                <div className="div" />
+                <button onClick={() => toast('Disliked — fewer videos like this on Home')}>
+                  <ThumbDownIcon size={18} />
+                </button>
+              </div>
+              <button className={`pill${later ? ' red' : ''}`} onClick={() => {
+                op('toggleWatchLater', video).then(() => toast(later ? 'Removed from Watch later' : 'Saved to Watch later'));
+              }} title={later ? 'Remove from Watch later' : 'Save to Watch later'}>
+                <ClockIcon size={18} /> {later ? 'In Watch later' : 'Watch later'}
+              </button>
+              <button className="pill" onClick={(e) => setSaveAnchor(e.currentTarget.getBoundingClientRect())} title="Save to playlist">
+                <PlaylistIcon size={18} /> Save
+              </button>
+              {!video.membersOnly && !video.isLive && (
+                <button className="pill" onClick={() => downloadVideo(video, settings?.downloadHeight ?? 720, toast)} title="Download">
+                  <DownloadIcon size={18} /> Download
+                </button>
+              )}
+            </div>
+          </div>
+
+          {saveAnchor && (
+            <Menu anchor={saveAnchor} onClose={() => setSaveAnchor(null)} width={240}>
+              <PlaylistPicker video={video} onClose={() => setSaveAnchor(null)} />
+            </Menu>
+          )}
+
+          <div className="meta-pending" role="status">
+            <span>
+              <b>Details are taking a while to load.</b>{' '}
+              The video keeps playing{error ? ` (${error})` : ''} — we'll keep retrying automatically.
+            </span>
+            <button className="btn" onClick={retryMeta}>Retry details</button>
+          </div>
+        </div>
+
+        <div className="watch-side mini-hide">
+          <div className="side-head">
+            <h2>Up next</h2>
+            {!railHidden && (
+              <button className="rail-toggle" onClick={() => saveSettings({ sidebarCollapsed: true })}
+                title="Hide related videos" aria-label="Hide related videos">
+                <PanelRightIcon size={18} /> Hide
+              </button>
+            )}
+          </div>
+          <div className="meta-pending" role="status">
+            <span>Recommendations are taking a while to load.</span>
+            <button className="btn ghost" onClick={retryMeta}>Retry</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={`watch-layout${settings?.theater ? ' theater' : ''} ${

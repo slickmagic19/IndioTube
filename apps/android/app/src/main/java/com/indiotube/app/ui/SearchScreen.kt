@@ -178,6 +178,11 @@ fun SearchScreen(container: Container, ui: UiRefs) {
                 val result = container.innerTube.search(trimmed, f, s, u, d)
                 entries = result.entries
                 continuation = result.continuation
+                // Warm the first results while the reader decides: a tap then
+                // starts from a resolved ladder instead of a fresh extraction.
+                container.warmLadders(
+                    result.entries.filterIsInstance<SearchEntry.Video>().map { it.video }
+                )
                 container.library.noteSearch(trimmed)
                 if (ui.recentSearches.firstOrNull() != trimmed) {
                     ui.recentSearches.remove(trimmed)
@@ -222,6 +227,9 @@ fun SearchScreen(container: Container, ui: UiRefs) {
                         val more = container.innerTube.searchContinuation(token)
                         entries = list + more.entries
                         continuation = more.continuation
+                        container.warmLadders(
+                            more.entries.filterIsInstance<SearchEntry.Video>().map { it.video }
+                        )
                     } catch (_: Exception) { continuation = null }
                     loadingMore = false
                 }

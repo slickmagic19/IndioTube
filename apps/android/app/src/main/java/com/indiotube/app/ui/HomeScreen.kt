@@ -64,7 +64,9 @@ import com.indiotube.app.data.continueWatching
 import com.indiotube.app.data.homeConnection
 import com.indiotube.app.data.recommendableVideos
 import com.indiotube.app.data.shouldRefreshFeed
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -152,10 +154,19 @@ fun HomeScreen(container: Container, ui: UiRefs) {
             }
         }
 
+        var pendingLocal: Deferred<List<VideoItem>>? = null
         try {
             val result = if (token != null) {
                 container.innerTube.homeContinuation(token)
             } else {
+                // The signed-out browse answers empty, so the local gather
+                // used to start only after that round trip finished. Start
+                // it beside the browse instead — in the composable scope,
+                // so a browse that wins never waits on it — and collect it
+                // only in the empty branch below.
+                pendingLocal = if (homeRequest) scope.async(Dispatchers.Default) {
+                    runCatching { container.localRecommendations(refresh) }.getOrElse { emptyList() }
+                } else null
                 container.innerTube.home(params, refresh)
             }
             error = null
@@ -171,7 +182,9 @@ fun HomeScreen(container: Container, ui: UiRefs) {
                 // so fall back to a feed built from this device's data:
                 // subscriptions, watch history and related videos.
                 localLoading = true
-                val freshLocal = try {
+                val freshLocal = if (pendingLocal != null) {
+                    pendingLocal.await().orEmpty()
+                } else try {
                     withContext(Dispatchers.Default) { container.localRecommendations(refresh) }
                 } catch (_: Exception) {
                     emptyList()

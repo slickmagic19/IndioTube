@@ -13,6 +13,7 @@ import com.indiotube.app.data.CaptionPrefs
 import com.indiotube.app.data.DownloadPrefs
 import com.indiotube.app.data.Downloads
 import com.indiotube.app.data.HomeSnapshot
+import com.indiotube.app.data.ApiTimeouts
 import com.indiotube.app.data.InnerTube
 import com.indiotube.app.data.LibraryStore
 import com.indiotube.app.data.Net
@@ -68,6 +69,15 @@ class Container(context: Context) {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(45, TimeUnit.SECONDS)
+        // The default dispatcher allows only 5 concurrent requests per host,
+        // which throttles the local-feed gather (32 channel pages against
+        // one API host) far below what its own parallelism intends. The
+        // playback/download clients already carry their own dispatchers;
+        // the API client gets the same treatment.
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        })
         .build()
 
     val downloadHttp: OkHttpClient = http.newBuilder()
@@ -116,7 +126,19 @@ class Container(context: Context) {
         stats.switchAccount(id)
     }
 
-    val innerTube = InnerTube(http)
+    // InnerTube JSON answers are small and sit on click paths (search,
+    // watch metadata), so they get the fail-fast API budgets (4 s connect /
+    // 12 s read): a throttling host that drops SYNs is then reported in
+    // seconds and the watch page can show its degraded layout, instead of
+    // burning most of a minute on the shared client's 15 s connect budget.
+    // Downloads, SponsorBlock, sync and stream resolving keep `http`.
+    val apiHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(ApiTimeouts.CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        .readTimeout(ApiTimeouts.READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        .writeTimeout(ApiTimeouts.READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        .build()
+
+    val innerTube = InnerTube(apiHttp)
     val sponsorBlock = SponsorBlock(http)
     val syncClient = SyncClient(http)
     val sponsorBlockPrefs = SponsorBlockPrefs(context)
@@ -170,7 +192,7 @@ class Container(context: Context) {
     // come from disk instead of costing cold network round trips. Already
     // cached windows are a no-op in the writer; a failed prefetch is simply
     // skipped — playback fetches the same bytes itself.
-    private fun prefetchStarts(qualities: VideoQualities) {
+    internal fun prefetchStarts(qualities: VideoQualities) {
         val streams = playbackWarmStreams(
             qualities,
             playbackPrefs.defaultQualityHeight.value,

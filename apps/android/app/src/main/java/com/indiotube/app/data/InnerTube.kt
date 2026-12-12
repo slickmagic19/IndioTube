@@ -240,6 +240,21 @@ data class PlaylistPage(
     val continuation: String?,
 )
 
+/**
+ * Connect/read budgets for InnerTube API posts (parity with the desktop
+ * shell's API agent). These sit on click paths (search, watch metadata):
+ * a throttling host drops SYNs outright, so a long connect budget times
+ * the transport's own retries burned most of a minute before the UI could
+ * react. 4 s still gives a slow-but-alive host several times its normal
+ * handshake, and the 12 s read budget is far beyond a JSON answer that
+ * arrives in well under a second. Heavy transfers (downloads, stream
+ * resolving, media) keep the shared client's patient budgets.
+ */
+object ApiTimeouts {
+    const val CONNECT_TIMEOUT_MS = 4_000
+    const val READ_TIMEOUT_MS = 12_000
+}
+
 class InnerTube(private val http: OkHttpClient) {
 
     private data class Cfg(val key: String, val version: String, val visitor: String?)

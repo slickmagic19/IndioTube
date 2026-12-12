@@ -220,7 +220,7 @@ suspend fun Container.localRecommendations(force: Boolean = false): List<VideoIt
             coroutineScope {
                 history.take(3).map { e ->
                     async(Dispatchers.IO) {
-                        withTimeoutOrNull(8_000L) {
+                        withTimeoutOrNull(6_000L) {
                             runCatching { innerTube.watch(e.video.videoId).related }
                                 .getOrElse { emptyList() }
                         } ?: emptyList()
@@ -232,7 +232,7 @@ suspend fun Container.localRecommendations(force: Boolean = false): List<VideoIt
             coroutineScope {
                 recentQueries.map { q ->
                     async(Dispatchers.IO) {
-                        withTimeoutOrNull(10_000L) {
+                        withTimeoutOrNull(6_000L) {
                             runCatching {
                                 innerTube.search(q).entries
                                     .filterIsInstance<SearchEntry.Video>()
@@ -299,16 +299,24 @@ private suspend fun Container.latestFromChannels(
     force: Boolean,
 ): List<VideoItem> {
     if (channelIds.isEmpty()) return emptyList()
-    val sem = Semaphore(8)
+    val sem = Semaphore(12)
+    // The first waves are where the pool comes from; after this long a
+    // refresh would rather answer from the channels already fetched than
+    // wait on the tail of a 32-channel queue.
+    val started = System.currentTimeMillis()
     return coroutineScope {
         channelIds.take(32).map { id ->
             async(Dispatchers.IO) {
                 sem.withPermit {
-                    withTimeoutOrNull(8_000L) {
-                        runCatching {
-                            innerTube.channelVideos(id, force = force).videos.take(perChannel)
-                        }.getOrElse { emptyList() }
-                    } ?: emptyList()
+                    if (System.currentTimeMillis() - started > 3_500L) {
+                        emptyList()
+                    } else {
+                        withTimeoutOrNull(8_000L) {
+                            runCatching {
+                                innerTube.channelVideos(id, force = force).videos.take(perChannel)
+                            }.getOrElse { emptyList() }
+                        } ?: emptyList()
+                    }
                 }
             }
         }.awaitAll().flatten()

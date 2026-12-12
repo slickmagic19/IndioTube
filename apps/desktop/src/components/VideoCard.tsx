@@ -270,6 +270,30 @@ export function RelatedCard({ video, active }: { video: VideoItem; active?: bool
   // click (or autoplay) then starts from a resolved ladder, not a 5 s wait.
   const hoverTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
+  // Rows the rail scrolls into view warm exactly like feed cards do, so the
+  // whole visible rail is ready by the time the eye reaches it — not just
+  // the rows the pointer happens to rest on.
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || perfLite() || video.isLive || video.membersOnly) return;
+    let timer = 0;
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => {
+            io.disconnect();
+            window.indio.streams.warm([video.videoId]);
+          }, 700);
+        } else {
+          window.clearTimeout(timer);
+        }
+      }
+    }, { threshold: 0.5, rootMargin: '100px' });
+    io.observe(el);
+    return () => { io.disconnect(); window.clearTimeout(timer); };
+  }, [video.videoId, video.isLive, video.membersOnly]);
   const startHoverWarm = () => {
     if (perfLite() || video.isLive || video.membersOnly || prefetched.has(video.videoId)) return;
     window.clearTimeout(hoverTimer.current);
@@ -280,7 +304,7 @@ export function RelatedCard({ video, active }: { video: VideoItem; active?: bool
     }, 150);
   };
   return (
-    <div className="related-item" onClick={() => openVideo(video)}
+    <div ref={rowRef} className="related-item" onClick={() => openVideo(video)}
       onMouseEnter={startHoverWarm}
       onMouseLeave={() => window.clearTimeout(hoverTimer.current)}
       style={active ? { background: 'var(--chip)' } : undefined}>

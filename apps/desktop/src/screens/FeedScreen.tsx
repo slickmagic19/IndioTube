@@ -84,13 +84,18 @@ export function FeedScreen({ mode }: { mode: 'home' | 'trending' }) {
     // front of a Home that is already on screen.
     const job: Promise<{ feed: Feed; popular: boolean }> = mode === 'home'
       ? (() => {
-        const trending = window.indio.trending({ force: plan.force }).catch(() => null);
+        // The speculative trending POST beside Home only matters when there
+        // is no grid to fall back on. On a refresh over a cached grid it is
+        // pure contention with the gather Home is waiting on, so it fires
+        // only without a cache — and if Home then comes back empty anyway,
+        // the cached grid stays rather than blanking the page.
+        const trending = cached ? null : window.indio.trending({ force: plan.force }).catch(() => null);
         return window.indio.home({ params, force: plan.force }).then(async (home) => {
           if (home.videos.length || home.chips.length) return { feed: home, popular: false };
-          const trend = await trending;
-          return trend && trend.videos.length
-            ? { feed: trend, popular: true }
-            : { feed: home, popular: false };
+          const trend = trending ? await trending : null;
+          if (trend && trend.videos.length) return { feed: trend, popular: true };
+          if (cached) return { feed: cached.feed, popular: cached.popular };
+          return { feed: home, popular: false };
         });
       })()
       : window.indio.trending({ force: plan.force }).then((f) => ({ feed: f, popular: true }));

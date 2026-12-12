@@ -503,6 +503,28 @@ impl ForegroundRegistry {
             && last.0 != id
             && now_ms.saturating_sub(last.1) < window_ms
     }
+
+    /// Foreground demand of any kind, for any video — including the one a
+    /// background download would serve. Media prefetch asks this (unlike
+    /// warm-ups, which may legitimately run for the very video being
+    /// clicked): while the viewer waits on anything at all, background
+    /// downloads only compete with their first segments.
+    pub fn any_demand(&self, now_ms: u64, window_ms: u64) -> bool {
+        if !self.lock_waiting().is_empty()
+            || !self
+                .blocked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        {
+            return true;
+        }
+        let last = self
+            .last_foreground
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !last.0.is_empty() && now_ms.saturating_sub(last.1) < window_ms
+    }
 }
 
 #[cfg(test)]
@@ -510,6 +532,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn any_demand_sees_waiting_blocked_and_recent_foreground() {
+        let registry = ForegroundRegistry::new();
+        let now = crate::stream_cache::now_ms();
+        assert!(!registry.any_demand(now, 2_500));
+        // Someone waiting — even briefly — counts, then stops counting.
+        registry.begin("abc");
+        assert!(registry.any_demand(now, 2_500));
+        registry.end("abc");
+        // Just ended: the recent-foreground window still counts...
+        assert!(registry.any_demand(now + 1_000, 2_500));
+        // ...and stops counting once the window passes.
+        assert!(!registry.any_demand(now + 10_000, 2_500));
+        // A blocked leader counts even with nobody actively waiting.
+        registry.mark_blocked("xyz");
+        assert!(registry.any_demand(now + 10_000, 2_500));
+        registry.clear_blocked("xyz");
+        assert!(!registry.any_demand(now + 10_000, 2_500));
+    }
 
     #[test]
     fn concurrent_callers_share_one_run() {

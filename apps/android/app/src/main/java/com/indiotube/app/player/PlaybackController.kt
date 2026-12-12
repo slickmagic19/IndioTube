@@ -862,10 +862,17 @@ class PlaybackController(
     // spending its first second waiting on the extractor.
     private fun prefetchLadder(videoId: String?) {
         val id = videoId ?: return
-        val resolver = container?.resolver ?: return
-        if (resolver.cachedQualities(id) != null) return
+        val c = container ?: return
         scope.launch(Dispatchers.IO) {
-            runCatching { resolver.qualities(id) }
+            val ladder = c.resolver.cachedQualities(id)
+                ?: runCatching { c.resolver.qualities(id) }.getOrNull()
+                ?: return@launch
+            // Next-up should start from disk, not just from a resolved
+            // ladder: warm its first bytes into the playback cache too
+            // (unmetered only, like every other media prefetch). A cached
+            // ladder can still be missing those bytes, so this runs either
+            // way; already-cached windows cost no network.
+            if (c.net.unmetered.value) c.prefetchStarts(ladder)
         }
     }
 

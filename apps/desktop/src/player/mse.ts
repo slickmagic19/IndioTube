@@ -13,6 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MutableRefObject, RefObject } from 'react';
 import { releaseMediaElement } from './mediaLifecycle';
+import { attemptPlay } from './playStartLogic';
 
 export interface Segment {
   /** Absolute byte offset in the file. */
@@ -577,8 +578,11 @@ export class MseSession {
       this.recoverStall();
     }, 500);
     // An element fed by MediaSource has no autoplay of its own: it must be
-    // asked to play, otherwise it sits on a frozen first frame.
-    try { await this.video.play(); } catch { /* blocked: a click starts it */ }
+    // asked to play, otherwise it sits on a frozen first frame. A policy
+    // rejection gets the shared muted retry; if playback still cannot start,
+    // the session is ready and the player drops its loading overlay so the
+    // ordinary click-to-play control takes over.
+    void (await attemptPlay(this.video, { allowMutedFallback: true }));
   }
 
   /** Bytes fetched by this session, for the Stats for nerds overlay. */

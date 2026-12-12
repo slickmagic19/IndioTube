@@ -8,14 +8,26 @@ use std::time::Duration;
 use indio_core::innertube::{Transport, UA_DESKTOP};
 use indio_core::proxy::{Upstream, UpstreamResponse};
 
-fn agent() -> ureq::Agent {
+/// Connect/read budgets for the media proxy agent. A stalled CDN range
+/// should fail in ~25 s so the player's own retry can swap edges, while a
+/// normal connect (well under a second) never sees the timeout at all.
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connect/read budgets for InnerTube API posts. These sit on click paths
+/// (search, watch metadata): a throttling host drops SYNs outright, so an
+/// 8 s connect budget times three transport attempts burned most of a
+/// minute before the UI could react. 4 s still gives a slow-but-alive host
+/// several times its normal handshake, and the 12 s read budget is far
+/// beyond a JSON answer that arrives in well under a second.
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const API_READ_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn agent_with(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .user_agent(UA_DESKTOP)
-        // Three attempts at 8 s each: a dead link is reported in ~25 s instead
-        // of a minute, while a normal connect (well under a second) never sees
-        // the timeout at all.
-        .timeout_connect(std::time::Duration::from_secs(8))
-        .timeout_read(std::time::Duration::from_secs(30))
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
         // The picture and the sound are two files on the same CDN host, and a
         // seek back re-asks for ranges that were just fetched. ureq keeps one
         // idle socket per host by default, so every second request paid for a
@@ -31,6 +43,14 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
+fn agent() -> ureq::Agent {
+    agent_with(PROXY_CONNECT_TIMEOUT, PROXY_READ_TIMEOUT)
+}
+
+fn api_agent() -> ureq::Agent {
+    agent_with(API_CONNECT_TIMEOUT, API_READ_TIMEOUT)
+}
+
 /// A cheap-to-clone handle on one connection pool.
 ///
 /// Cloning shares the same `ureq::Agent`, so every command and every
@@ -43,7 +63,9 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new() -> Self {
-        Self { agent: Arc::new(agent()) }
+        // The API transport (not the media proxy) gets the short budgets:
+        // its answers are small JSON, and its callers are waiting on clicks.
+        Self { agent: Arc::new(api_agent()) }
     }
 }
 
@@ -332,6 +354,18 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn api_agent_budgets_fail_fast_without_starving_slow_hosts() {
+        // Click-path JSON must fail in seconds when a host stops answering
+        // SYNs (the 10060 field failure): three transport attempts at the
+        // API connect budget have to resolve well inside a minute. The
+        // proxy keeps its longer budgets for stalled media ranges.
+        assert!(API_CONNECT_TIMEOUT <= Duration::from_secs(5));
+        assert!(API_READ_TIMEOUT <= Duration::from_secs(15));
+        assert!(API_CONNECT_TIMEOUT < PROXY_CONNECT_TIMEOUT);
+        assert!(API_READ_TIMEOUT < PROXY_READ_TIMEOUT);
     }
 
     #[test]

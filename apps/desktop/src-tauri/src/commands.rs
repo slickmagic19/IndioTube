@@ -131,6 +131,28 @@ pub async fn home(
             return Ok(page);
         }
     }
+    // Signed-out Home answers empty, so a manual refresh used to pay the
+    // browse round trip and then the whole local gather in series. On an
+    // explicit refresh, run the gather beside the browse instead:
+    // whichever way the browse answers, the fallback is already in flight.
+    // It runs on a detached thread because a browse that wins must return
+    // at once — its result (and the snapshot it stores) is dropped, never
+    // waited on. Cold loads do not race: instant_page already painted a
+    // mix, and a discarded gather is pure connection pressure at exactly
+    // the moment the viewer may click something.
+    let gather_rx = if params.is_none() && force {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let feed = Arc::clone(&state.local_feed);
+        let lib = lib.clone();
+        let factory = Arc::clone(&factory);
+        std::thread::spawn(move || {
+            let videos = feed.build(&lib, force, &factory);
+            let _ = tx.send(videos);
+        });
+        Some(rx)
+    } else {
+        None
+    };
     let remote = with_tube(&state, |tube| tube.home(params.as_deref(), force).map_err(err));
     let (chips, videos, continuation) = match remote {
         Ok(feed) => (feed.chips, feed.videos, feed.continuation),
@@ -155,7 +177,10 @@ pub async fn home(
     // A category chip is a YouTube-side filter; local recommendations cannot
     // honour it, so only the plain Home tab falls back to the local mix.
     // The gather runs on its own clients, so the shared one stays free.
-    let local = state.local_feed.build(&lib, force, &factory);
+    let local = match gather_rx {
+        Some(rx) => rx.recv().unwrap_or_default(),
+        None => state.local_feed.build(&lib, force, &factory),
+    };
     if local.is_empty() {
         return Ok(json!({ "feed": {
             "chips": chips,
@@ -280,6 +305,11 @@ pub async fn search(
 ) -> Result<Value, String> {
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
+    // A search is the viewer waiting: warm drainers stand down while it
+    // loads (the same foreground registry clicks use), so its results
+    // never fight background extractions for connections.
+    state.ladder_foreground.begin("");
+    let _fg = ForegroundGuard { registry: &state.ladder_foreground, video_id: String::new() };
     let filters = filters.unwrap_or(Value::Null);
     let number = |key: &str| filters.get(key).and_then(Value::as_u64).map(|n| n as u32);
     let params = build_search_params(SearchFilters {
@@ -488,6 +518,13 @@ pub async fn channel_about(
 pub async fn watch(state: State<'_, Arc<AppState>>, video_id: String) -> Result<Value, String> {
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
+    // Metadata is on the click's critical path (title row, Up next rail):
+    // register as foreground demand so warm drainers — and their media
+    // prefetch — stand down while it loads, exactly as they do for the
+    // ladder. Under load this request used to queue behind background
+    // work until YouTube throttling killed it outright.
+    state.ladder_foreground.begin(&video_id);
+    let _fg = ForegroundGuard { registry: &state.ladder_foreground, video_id: video_id.clone() };
     let data = with_tube(&state, |tube| tube.watch(&video_id).map_err(err))?;
     Ok(json!({ "data": data }))
     })
@@ -1021,25 +1058,38 @@ pub async fn play_url(
 /// the Retry button) remains the backstop.
 pub fn refresh_entry_url(state: &AppState, entry: &TokenEntry) -> Option<String> {
     let video_id = entry.video_id.as_deref()?;
+    // The sibling track's rejection usually lands first and its forced
+    // extraction stores a fresh ladder — a stale-ladder click rejects on
+    // BOTH tracks, and extracting twice for one click measured >20 s to
+    // the first frame. So serve the cache whenever it no longer holds the
+    // rejected URL; only a cache still holding it (or no cache) earns an
+    // extraction of its own.
+    if let Some(cached) = cached_ladder(state, video_id) {
+        if let Some(url) = refreshed_url(entry, &cached) {
+            return Some(url);
+        }
+    }
     let ladder = ladder_for(state, video_id, true, false).ok()?;
+    refreshed_url(entry, &ladder)
+}
+
+/// The fresh URL `ladder` offers for a rejected token: the track the token
+/// was minted for, unless this ladder still holds the very URL the CDN
+/// rejected (a refresh handing that back changes nothing — spare the
+/// retry, which could only fail the same way) or cannot help at all.
+fn refreshed_url(entry: &TokenEntry, ladder: &QualityLadder) -> Option<String> {
     if ladder.is_live {
         return None;
     }
-    let picked = pick_tracks(&ladder, entry.height, None).ok()?;
-    let picked_url = match entry.role.as_deref() {
+    let picked = pick_tracks(ladder, entry.height, None).ok()?;
+    let url = match entry.role.as_deref() {
         Some("audio") => picked.audio,
         _ => Some(picked.url),
-    };
-    let picked_url = picked_url?;
-    // A refresh that hands back the URL the CDN just rejected changes
-    // nothing — spare the retry, which could only fail the same way. This
-    // happens when the forced run joined a warm-up flight that returned
-    // the cached ladder instead of extracting; the player's own recovery
-    // (a forced run of its own, by then the flight leader) still follows.
-    if picked_url == entry.url {
+    }?;
+    if url == entry.url {
         return None;
     }
-    Some(picked_url)
+    Some(url)
 }
 
 /// How much of each track's start a background warm-up downloads ahead of
@@ -1065,6 +1115,23 @@ fn prefetch_starts(state: &AppState, _video_id: &str, ladder: &QualityLadder) {
     if ladder.is_live {
         return;
     }
+    // Background media downloads stand down the moment the viewer is
+    // personally waiting on anything — a click's ladder, a watch load, or
+    // the first frames of a video that just started. Their first segments
+    // own the connection: a warm-up downloading 8 MB through a click's
+    // startup stretches it, and enough of them tripped YouTube's
+    // connection throttling outright (connect timeouts on the foreground
+    // requests themselves). The ladder stays cached either way, so a
+    // click still skips the extraction; only the head bytes, fetched on
+    // demand, are given up. A deep warm backlog likewise means "busy
+    // already": this ladder is stored, skip the downloads.
+    let downloads_ok = |state: &AppState| {
+        !state.ladder_foreground.any_demand(now_ms(), FOREGROUND_QUIET_MS)
+            && state.warm.len() <= 6
+    };
+    if !downloads_ok(state) {
+        return;
+    }
     let (height, fps) = {
         let settings = state
             .settings
@@ -1078,18 +1145,18 @@ fn prefetch_starts(state: &AppState, _video_id: &str, ladder: &QualityLadder) {
     let Ok(picked) = pick_tracks(ladder, height, fps) else {
         return;
     };
-    let mut jobs: Vec<(String, u64)> = vec![(picked.url, VIDEO_PREFETCH_BYTES - 1)];
-    if let Some(audio) = picked.audio {
-        jobs.push((audio, AUDIO_PREFETCH_BYTES - 1));
+    // Sequential, checked between tracks: the video head matters most,
+    // and the audio head is skipped entirely if a click landed meanwhile
+    // (the player fetches both itself then, cache-slicing what arrived).
+    if !downloads_ok(state) {
+        return;
     }
-    // Both tracks in parallel, like the player asks.
-    std::thread::scope(|scope| {
-        for (url, end) in &jobs {
-            scope.spawn(|| {
-                state.proxy.prefetch_range(url, 0, *end);
-            });
+    state.proxy.prefetch_range(&picked.url, 0, VIDEO_PREFETCH_BYTES - 1);
+    if let Some(audio) = &picked.audio {
+        if downloads_ok(state) {
+            state.proxy.prefetch_range(audio, 0, AUDIO_PREFETCH_BYTES - 1);
         }
-    });
+    }
 }
 
 /// The viewer picked another video (or left the page): stop resolving this
@@ -1282,6 +1349,55 @@ mod tests {
         // Untouched and stale: deep's own age has passed the TTL by now.
         assert!(touch_ladder(&mut cache, "deep", later).is_none());
         assert!(touch_ladder(&mut cache, "absent", later).is_none());
+    }
+
+    #[test]
+    fn refreshed_url_reuses_a_ladder_that_no_longer_holds_the_rejected_url() {
+        // The sibling-track case: the video track's rejection already
+        // re-extracted, so the cache holds fresh URLs. The audio token
+        // (still holding the rejected one) is served from that cache entry
+        // instead of forcing a second extraction for the same click.
+        let ladder = build_qualities(&json!({
+            "id": "vid", "title": "V", "duration": 10,
+            "formats": [{ "height": 720, "vcodec": "avc1", "acodec": "none", "url": "https://cdn/v-fresh" },
+                        { "vcodec": "none", "acodec": "mp4a", "url": "https://cdn/a-fresh" }]
+        }));
+        let entry = |url: &str, role: &str| TokenEntry {
+            url: url.to_string(),
+            video_id: Some("vid".to_string()),
+            role: Some(role.to_string()),
+            height: Some(720),
+            at: Instant::now(),
+        };
+        assert_eq!(
+            refreshed_url(&entry("https://cdn/a-stale", "audio"), &ladder).as_deref(),
+            Some("https://cdn/a-fresh")
+        );
+        assert_eq!(
+            refreshed_url(&entry("https://cdn/v-stale", "video"), &ladder).as_deref(),
+            Some("https://cdn/v-fresh")
+        );
+        // A ladder still holding the rejected URL cannot help: the caller
+        // falls through to a forced extraction instead.
+        assert_eq!(refreshed_url(&entry("https://cdn/a-fresh", "audio"), &ladder), None);
+        assert_eq!(refreshed_url(&entry("https://cdn/v-fresh", "video"), &ladder), None);
+    }
+
+    #[test]
+    fn refreshed_url_never_serves_a_live_ladder() {
+        let ladder = build_qualities(&json!({
+            "id": "live", "title": "Live", "duration": 10,
+            "live_status": "is_live",
+            "formats": [{ "height": 720, "vcodec": "avc1", "acodec": "none", "url": "https://cdn/v" }]
+        }));
+        let entry = TokenEntry {
+            url: "https://cdn/stale".to_string(),
+            video_id: Some("live".to_string()),
+            role: Some("video".to_string()),
+            height: Some(720),
+            at: Instant::now(),
+        };
+        assert_eq!(refreshed_url(&entry, &ladder), None);
     }
 
     /// A trimmed `yt-dlp --dump-single-json` document: one muxed 360p rung, a

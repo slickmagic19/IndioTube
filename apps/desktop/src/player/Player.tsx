@@ -16,6 +16,7 @@ import {
   CONTROLS_HIDE_DELAY_AFTER_LEAVE_MS, CONTROLS_HIDE_DELAY_MS,
   cursorHidden,
 } from './controlsLogic';
+import { attemptPlay, shouldShowPlayerError } from './playStartLogic';
 import { StatsForNerds } from './StatsForNerds';
 import { VolumeBooster, boostedPercent } from './volumeBoost';
 import { perfLite } from '../perf';
@@ -80,6 +81,10 @@ export function Player(props: PlayerProps) {
   // True whenever the decoder is waiting for data (start, seek or rebuffer).
   const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Separate from stream errors: the element is loaded and healthy, but the
+  // browser would not start it. Its Retry is another play request, not a
+  // pointless re-extraction of a stream that already works.
+  const [playBlocked, setPlayBlocked] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [now, setNow] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -132,6 +137,12 @@ export function Player(props: PlayerProps) {
   const recoveryRef = useRef<{ videoId: string; tries: number }>({ videoId: '', tries: 0 });
   // One recovery at a time: an error storm must not spawn parallel retries.
   const recoveringRef = useRef(false);
+  // Play requests race source swaps, seeks and pauses. The attempt token
+  // (plus the video id it was issued for) lets a late rejection tell whether
+  // anything it says still applies to the video on screen.
+  const videoIdRef = useRef(video.videoId);
+  videoIdRef.current = video.videoId;
+  const playAttemptRef = useRef(0);
   // Bumped on every seek so a stale "audio is ready, resume the picture"
   // callback can never fire after the viewer has already skipped again.
   const seekTokenRef = useRef(0);
@@ -243,6 +254,7 @@ export function Player(props: PlayerProps) {
   const mseStartRef = useRef(0);
 
   const applySource = useCallback((src: StreamSrc, startAt?: number) => {
+    playAttemptRef.current += 1;
     lastSrcRef.current = src;
     setSourceInfo((prev) => (
       prev && prev.height === src.height && prev.videoCodec === (src.videoCodec ?? null)
@@ -296,10 +308,21 @@ export function Player(props: PlayerProps) {
     setMseSrc(null);
     const src = lastSrcRef.current;
     if (src) setSrcs(src);
+    setPlayBlocked(false);
     setLoading(false);
   }, []);
 
-  const { sessionRef: mseSessionRef } = useMseSource(videoRef, mseSrc, fetchRange, onMseError, mseStartRef);
+  const { active: mseActive, sessionRef: mseSessionRef } = useMseSource(videoRef, mseSrc, fetchRange, onMseError, mseStartRef);
+
+  // The MSE session resolving means its headers/appends are in place. If its
+  // autoplay was refused, the element is paused on a ready frame: drop the
+  // loading overlay so the normal click-to-play affordance appears instead
+  // of an endless spinner over a playable video.
+  useEffect(() => {
+    if (!mseActive) return;
+    const v = videoRef.current;
+    if (v && v.paused && v.readyState >= 2 && !v.ended) setLoading(false);
+  }, [mseActive, video.videoId]);
 
   // Closing playback unmounts this component; stop the media pipeline too, in
   // case the element is still attached for a frame.
@@ -307,8 +330,10 @@ export function Player(props: PlayerProps) {
 
   useEffect(() => {
     let cancelled = false;
+    playAttemptRef.current += 1;
     setLoading(true);
     setError(null);
+    setPlayBlocked(false);
     setQualities(null);
     setSrcs(null);
     setMseSrc(null);
@@ -479,6 +504,7 @@ export function Player(props: PlayerProps) {
         recoveryRef.current.tries += 1;
         if (attempt === 0) setLoading(true);
         setError(null);
+        setPlayBlocked(false);
         try {
           await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
           const q = await window.indio.streams.qualities(video.videoId, true);
@@ -508,6 +534,37 @@ export function Player(props: PlayerProps) {
       recoveringRef.current = false;
     }
   }, [video.videoId, height, fps]);
+
+  // The one way the player asks an element to run. `playStartLogic` settles
+  // the race between competing play paths against the element's live state;
+  // this wrapper turns that verdict into UI state. A stale rejection from a
+  // superseded attempt changes nothing, a policy refusal becomes the
+  // click-to-start state (never a fake stream error), and a genuine play
+  // failure goes through the bounded stream recovery ladder.
+  const playVideo = useCallback(async (v: HTMLVideoElement) => {
+    const attempt = ++playAttemptRef.current;
+    const attemptVideoId = video.videoId;
+    const isCurrent = () => playAttemptRef.current === attempt && videoIdRef.current === attemptVideoId;
+    const outcome = await attemptPlay(v, { allowMutedFallback: true, isCurrent });
+    if (!isCurrent()) return outcome;
+    if (outcome === 'playing') {
+      setPlayBlocked(false);
+      setError(null);
+      setLoading(false);
+      setPlaying(true);
+    } else if (outcome === 'blocked') {
+      setLoading(false);
+      setPlayBlocked(true);
+    } else if (outcome === 'failed') {
+      setLoading(false);
+      void recoverStream();
+    } else if (outcome === 'interrupted' && v.paused && v.readyState >= 2 && !v.ended) {
+      // Loaded but not running (for example its start was interrupted):
+      // show the play affordance instead of spinning forever.
+      setLoading(false);
+    }
+    return outcome;
+  }, [video.videoId, recoverStream]);
 
   // A clock that runs while the picture stays black is the one failure the
   // element never reports. Nudge the pipeline first; if frames still do not
@@ -545,12 +602,15 @@ export function Player(props: PlayerProps) {
         }
         playAudio(a, true);
       }
-      v.play().catch(() => setError('Playback was blocked — click to start.'));
+      void playVideo(v);
     } else {
+      // Invalidate any play request still in flight before pausing, so its
+      // late rejection cannot resurrect playback or raise an error.
+      playAttemptRef.current += 1;
       v.pause();
       if (a) a.pause();
     }
-  }, [srcs]);
+  }, [srcs, playVideo]);
 
   // A skip moves both clocks and only resumes the picture once the audio can
   // play from the new position. When the target is already buffered the sound
@@ -598,7 +658,7 @@ export function Player(props: PlayerProps) {
       const ready = a.readyState >= 2 && !a.seeking;
       if (!ready) {
         a.muted = true;
-        if (v.paused) v.play().catch(() => undefined);
+        if (v.paused) void playVideo(v);
         return;
       }
       // The audio is confirmed at the new position: settle the tick so it
@@ -607,7 +667,7 @@ export function Player(props: PlayerProps) {
       // actually running.
       lastSeekRef.current = 0;
       a.muted = mutedRef.current;
-      const resumeVideo = () => { if (v.paused) v.play().catch(() => undefined); };
+      const resumeVideo = () => { if (v.paused) void playVideo(v); };
       playAudio(a, true).then(resumeVideo);
       window.setTimeout(resumeVideo, 500);
     };
@@ -616,7 +676,7 @@ export function Player(props: PlayerProps) {
     a.addEventListener('seeked', check);
     a.addEventListener('canplay', check);
     a.addEventListener('loadeddata', check);
-  }, [srcs]);
+  }, [srcs, playVideo]);
 
   const seekTo = useCallback((seconds: number) => {
     const v = videoRef.current;
@@ -660,12 +720,12 @@ export function Player(props: PlayerProps) {
         if (vv.src.startsWith('blob:')) return;
         vv.currentTime = t;
         if (aa && src.audio) aa.currentTime = t;
-        if (wasPlaying) { vv.play().catch(() => undefined); aa?.play().catch(() => undefined); }
+        if (wasPlaying) { void playVideo(vv); aa?.play().catch(() => undefined); }
       });
     } catch (e: any) {
       toast(String(e?.message || e));
     }
-  }, [saveSettings, toast, video.videoId]);
+  }, [saveSettings, toast, video.videoId, playVideo]);
 
   // Chromium may reject an unmuted play() on the audio element (it is a second
   // element the viewer never clicked). Muted playback is always allowed, so
@@ -697,7 +757,7 @@ export function Player(props: PlayerProps) {
     const a = audioRef.current;
     if (!v) return;
     if (!hasAudio || !a) {
-      v.play().catch(() => undefined);
+      void playVideo(v);
       return;
     }
     let started = false;
@@ -712,7 +772,7 @@ export function Player(props: PlayerProps) {
       // tick later is what clipped the first fraction of a second of sound.
       a.muted = mutedRef.current;
       lastSeekRef.current = 0;
-      const resumeVideo = () => { if (v.paused) v.play().catch(() => undefined); };
+      const resumeVideo = () => { if (v.paused) void playVideo(v); };
       playAudio(a, true).then(resumeVideo);
       // Never leave the picture waiting when the audio is slow to start.
       window.setTimeout(resumeVideo, 500);
@@ -723,7 +783,7 @@ export function Player(props: PlayerProps) {
       a.addEventListener('canplay', go);
       a.addEventListener('loadeddata', go);
     }
-  }, []);
+  }, [playVideo]);
 
   // Keep the media elements in sync when the source pair changes.
   useEffect(() => {
@@ -931,7 +991,7 @@ export function Player(props: PlayerProps) {
       setPipActive(false);
       // Chromium can leave the element paused after the PiP window closes;
       // pick playback back up where it was instead of a frozen frame.
-      if (wasPlayingBeforePip.current && v.paused) v.play().catch(() => undefined);
+      if (wasPlayingBeforePip.current && v.paused) void playVideo(v);
     };
     v.addEventListener('enterpictureinpicture', onEnter);
     v.addEventListener('leavepictureinpicture', onLeave);
@@ -939,7 +999,7 @@ export function Player(props: PlayerProps) {
       v.removeEventListener('enterpictureinpicture', onEnter);
       v.removeEventListener('leavepictureinpicture', onLeave);
     };
-  }, [srcs]);
+  }, [srcs, playVideo]);
 
   // ---- YouTube-style control fade ---------------------------------------------
   // The CSS used to show the controls for as long as the pointer was anywhere
@@ -1208,6 +1268,8 @@ export function Player(props: PlayerProps) {
     const onPlaying = () => {
       setBuffering(false);
       setLoading(false);
+      setPlayBlocked(false);
+      setError(null);
       window.clearTimeout(stallTimer);
     };
     const onCanPlay = () => setBuffering(false);
@@ -1231,11 +1293,15 @@ export function Player(props: PlayerProps) {
     () => mseSessionRef.current?.stats() ?? null,
     [mseSessionRef],
   );
+  // Belt and braces on top of clearing stale state at every play event: an
+  // error string must never be able to cover a running picture.
+  const showErrorOverlay = shouldShowPlayerError({ playing, pipActive, error, playBlocked });
+  const playerErrorText = error ?? 'Playback was blocked — click the play button to start.';
 
   return (
     <div
       ref={frameRef}
-      className={`player-frame${(!playing && !loading && !error) ? ' paused' : ''}${
+      className={`player-frame${(!playing && !loading && !error && !playBlocked) ? ' paused' : ''}${
         controlsShown ? ' controls-open' : ''
       }${cursorHidden(playing, controlsShown) ? ' hide-cursor' : ''}`}
       onMouseMove={wakeControls}
@@ -1277,14 +1343,24 @@ export function Player(props: PlayerProps) {
         }}
         onPlay={() => {
           setPlaying(true);
+          setPlayBlocked(false);
+          setError(null);
           // A frame actually reached the screen: the retry budget starts over.
           recoveryRef.current = { videoId: video.videoId, tries: 0 };
         }}
-        onPlaying={() => { setBuffering(false); setPlaying(true); setLoading(false); }}
+        onPlaying={() => {
+          setBuffering(false); setPlaying(true); setLoading(false);
+          setPlayBlocked(false); setError(null);
+        }}
         onWaiting={() => setBuffering(true)}
         onCanPlay={() => setBuffering(false)}
         onStalled={() => setBuffering(true)}
-        onPause={() => { setPlaying(false); saveProgress(); }}
+        onPause={() => {
+          // Any play request still in flight is superseded by this pause;
+          // its late rejection must not become an error over the next start.
+          playAttemptRef.current += 1;
+          setPlaying(false); saveProgress();
+        }}
         onEnded={() => { saveProgress(); if (settings?.autoplay && queue.length > queueIndex + 1) onNext(); }}
         onError={(e) => {
           // Code 1 is "aborted", which is normal while switching sources.
@@ -1359,28 +1435,32 @@ export function Player(props: PlayerProps) {
           {cueLines.map((line, i) => <span key={i}>{line}</span>)}
         </div>
       )}
-      {loading && !error && (
+      {loading && !error && !playBlocked && (
         <div className="load-overlay">
           {video.thumbnail && <img src={thumbVariant(video.thumbnail, perfLite()) || undefined} alt="" aria-hidden="true" />}
           <div className="load-overlay-scrim" />
           <Spinner />
         </div>
       )}
-      {!loading && buffering && !error && !pipActive && (
+      {!loading && buffering && !showErrorOverlay && !pipActive && (
         <div className="buffer-overlay" role="status" aria-live="polite">
           <Spinner />
         </div>
       )}
-      {error && (
+      {showErrorOverlay && (
         <div style={{
           position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', gap: 12,
           alignItems: 'center', justifyContent: 'center', color: '#fff', background: 'rgba(0,0,0,.6)', padding: 24,
           textAlign: 'center',
         }}>
-          <div>{error}</div>
-          {!video.membersOnly && !video.isLive && (
+          <div>{playerErrorText}</div>
+          {playBlocked ? (
+            // The stream is fine; only the start was refused. This click is
+            // the gesture the browser wants, so retry the play itself.
+            <button className="btn" onClick={togglePlay}>Retry</button>
+          ) : !video.membersOnly && !video.isLive && (
             <button className="btn" onClick={async () => {
-              setError(null); setLoading(true);
+              setError(null); setPlayBlocked(false); setLoading(true);
               try {
                 const q = await window.indio.streams.qualities(video.videoId, true);
                 setQualities(q);
@@ -1399,7 +1479,7 @@ export function Player(props: PlayerProps) {
           </button>
         </div>
       )}
-      {!playing && !loading && !error && !pipActive && (
+      {!playing && !loading && !showErrorOverlay && !pipActive && (
         <button className="center-play" onClick={togglePlay} aria-label="Play video" title="Play">
           <PlayIcon size={64} />
         </button>

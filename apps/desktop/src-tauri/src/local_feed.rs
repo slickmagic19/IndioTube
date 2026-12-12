@@ -42,6 +42,15 @@ pub const PAGE_SIZE: usize = 40;
 const REBUILD_THRESHOLD: usize = 12;
 const MAX_CHANNELS: usize = 32;
 const CHANNEL_WORKERS: usize = 16;
+/// How long the channel queue may keep starting new fetches. The first
+/// seconds of a gather are where the pool comes from; a feed answered from
+/// the channels fetched so far beats a refresh that waits on the tail of a
+/// 32-channel queue (or one hung request) for its last few videos.
+const GATHER_DEADLINE: Duration = Duration::from_millis(2_500);
+/// Uploads fetched before the queue stops starting new channels: once the
+/// pool holds this many, a longer queue adds breadth the ranking (three per
+/// channel at most) cannot use anyway.
+const GATHER_POOL_TARGET: usize = 240;
 
 const STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "that", "this", "you", "your", "how", "what", "why",
@@ -765,13 +774,16 @@ impl LocalFeed {
         let mut uploads: Vec<VideoItem> = Vec::new();
         let mut related: Vec<VideoItem> = Vec::new();
         let mut searched: Vec<VideoItem> = Vec::new();
+        let started = Instant::now();
         std::thread::scope(|scope| {
             // Channel uploads, worked off a shared queue like the eight
             // JavaScript workers did.
             let queue = Arc::new(Mutex::new(channels.clone()));
+            let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut upload_handles = Vec::new();
             for _ in 0..CHANNEL_WORKERS.min(channels.len()) {
                 let queue = Arc::clone(&queue);
+                let fetched = Arc::clone(&fetched);
                 upload_handles.push(scope.spawn(move || {
                     let mut tube = new_tube();
                     let mut mine = Vec::new();
@@ -781,12 +793,20 @@ impl LocalFeed {
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .pop();
                         let Some(channel) = next else { break };
+                        if started.elapsed() > GATHER_DEADLINE
+                            || fetched.load(Ordering::SeqCst) >= GATHER_POOL_TARGET
+                        {
+                            break;
+                        }
                         // The Videos tab, like the JavaScript's default: with no
                         // params YouTube answers the channel's Featured page.
                         if let Ok(page) =
                             tube.channel_videos(&channel, Some(CHANNEL_TAB_VIDEOS), force)
                         {
-                            mine.extend(page.videos.into_iter().take(20));
+                            let batch: Vec<VideoItem> =
+                                page.videos.into_iter().take(20).collect();
+                            fetched.fetch_add(batch.len(), Ordering::SeqCst);
+                            mine.extend(batch);
                         }
                     }
                     mine
@@ -834,16 +854,19 @@ impl LocalFeed {
                     uploads.extend(videos);
                 }
             }
+            eprintln!("[indio] gather channels done at {:?}", started.elapsed());
             for handle in related_handles {
                 if let Ok(videos) = handle.join() {
                     related.extend(videos);
                 }
             }
+            eprintln!("[indio] gather related done at {:?}", started.elapsed());
             for handle in search_handles {
                 if let Ok(videos) = handle.join() {
                     searched.extend(videos);
                 }
             }
+            eprintln!("[indio] gather searched done at {:?}", started.elapsed());
         });
 
         // Related rails both join the pool and weight it: they are the closest

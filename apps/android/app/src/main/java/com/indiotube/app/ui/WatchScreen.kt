@@ -98,6 +98,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -218,6 +219,15 @@ fun WatchScreen(
     // swaps them in the same recomposition as the title, instead of leaving
     // the previous video's description or comments on screen.
     var watch by remember(video.videoId) { mutableStateOf<com.indiotube.app.data.WatchData?>(null) }
+    // Watch-metadata degradation (see WatchMetaLogic): set when an attempt
+    // fails or outlives the display deadline, so the page shows its
+    // card-known degraded layout instead of waiting indefinitely. The
+    // retry nonce restarts the loop; the in-flight count (shared across
+    // loop restarts) stops a manual retry from doubling a running attempt.
+    var metaFailed by remember(video.videoId) { mutableStateOf(false) }
+    var metaError by remember(video.videoId) { mutableStateOf<String?>(null) }
+    var metaRetryNonce by remember { mutableIntStateOf(0) }
+    var metaInFlight by remember { mutableIntStateOf(0) }
     var comments by remember(video.videoId) { mutableStateOf<List<CommentItem>>(emptyList()) }
     var commentsToken by remember(video.videoId) { mutableStateOf<String?>(null) }
     var loadingComments by remember(video.videoId) { mutableStateOf(false) }
@@ -311,38 +321,67 @@ fun WatchScreen(
         container.library.noteOpen(videoArg)
     }
 
-    // watch metadata + first page of comments
-    LaunchedEffect(video.videoId) {
-        try {
-            val w = container.innerTube.watch(video.videoId)
-            watch = w
+    // Watch metadata + first page of comments, through the bounded loop
+    // (see WatchMetaLogic): attempts never overlap, and a failure or the
+    // display deadline flips the page to its degraded card-known layout
+    // while retries continue in the background. The player never stops
+    // for any of this — it streams from the clicked card.
+    LaunchedEffect(video.videoId, metaRetryNonce) {
+        WatchMetaLogic.runMetaLoop(
+            task = { container.innerTube.watch(video.videoId) },
+            onAttemptStart = { metaInFlight++ },
+            onAttemptEnd = { metaInFlight = (metaInFlight - 1).coerceAtLeast(0) },
+            onLoadingTooLong = { metaFailed = true },
+            onFailure = { e ->
+                metaError = e.message ?: e.toString()
+                metaFailed = true
+            },
+            onSuccess = { w ->
+                metaFailed = false
+                metaError = null
+                watch = w
+                // The up-next rail is the likeliest next click (or autoplay):
+                // have its first videos resolved and started while this one
+                // plays, exactly like the feed warms its top cards.
+                container.warmLadders(w.related)
 
-            // The watch page knows the real channel photo even when the card
-            // that opened it did not; backfill saved copies (history, likes,
-            // playlists) so avatars never stay blank.
-            container.library.enrichVideo(
-                VideoItem(
-                    videoId = w.videoId,
-                    title = w.title,
-                    channelId = w.channelId,
-                    channelName = w.channelName,
-                    channelAvatar = w.channelAvatar,
-                    viewsText = w.viewsText,
-                    publishedText = w.publishedText,
-                    membersOnly = w.membersOnly,
-                ),
-            )
-            val token = w.commentsToken
-            if (token != null) {
-                loadingComments = true
-                try {
-                    val page = container.innerTube.comments(token)
-                    comments = page.comments
-                    commentsToken = page.continuation
-                } catch (_: Exception) { /* comments are optional */ }
-                loadingComments = false
-            }
-        } catch (_: Exception) { /* player still works without metadata */ }
+                // The watch page knows the real channel photo even when the card
+                // that opened it did not; backfill saved copies (history, likes,
+                // playlists) so avatars never stay blank.
+                container.library.enrichVideo(
+                    VideoItem(
+                        videoId = w.videoId,
+                        title = w.title,
+                        channelId = w.channelId,
+                        channelName = w.channelName,
+                        channelAvatar = w.channelAvatar,
+                        viewsText = w.viewsText,
+                        publishedText = w.publishedText,
+                        membersOnly = w.membersOnly,
+                    ),
+                )
+                val token = w.commentsToken
+                if (token != null) {
+                    scope.launch {
+                        loadingComments = true
+                        try {
+                            val page = container.innerTube.comments(token)
+                            comments = page.comments
+                            commentsToken = page.continuation
+                        } catch (_: Exception) { /* comments are optional */ }
+                        loadingComments = false
+                    }
+                }
+            },
+        )
+    }
+
+    // Manual retry restarts the metadata loop — unless an attempt is
+    // already in flight, in which case a second request would only add
+    // pressure on a host that is already throttling us.
+    fun retryMeta() {
+        if (metaInFlight > 0) return
+        metaRetryNonce++
     }
 
     // Reply threads are loaded per parent comment, the first time the user
@@ -986,6 +1025,19 @@ fun WatchScreen(
             }
         }
 
+        // Degraded layout while the metadata loop retries: the card-known
+        // title/channel/counts above stay, this panel stands where the
+        // description would be, and the player is never interrupted.
+        if (watch == null && metaFailed) {
+            item {
+                MetaPendingPanel(
+                    message = "Details are taking a while to load. The video keeps playing — we'll keep retrying automatically.",
+                    error = metaError,
+                    onRetry = { retryMeta() },
+                )
+            }
+        }
+
         // ---- live chat -------------------------------------------------
         val chatInfo = watch?.liveChat
         if (chatInfo != null) {
@@ -1013,6 +1065,7 @@ fun WatchScreen(
             item {
                 Text(
                     when {
+                        watch == null && metaFailed -> "Comments are taking a while to load."
                         watch == null -> "Loading comments…"
                         watch?.commentsToken == null -> "Comments are turned off."
                         else -> "No comments yet. Be the first to react?"
@@ -1112,6 +1165,14 @@ fun WatchScreen(
                             onAddToQueue = { ui.addToQueue(v) },
                         )
                     },
+                )
+            }
+        } else if (watch == null && metaFailed) {
+            item {
+                MetaPendingPanel(
+                    message = "Recommendations are taking a while to load.",
+                    error = metaError,
+                    onRetry = { retryMeta() },
                 )
             }
         }
@@ -2178,6 +2239,33 @@ private fun CommentText(
             if (maxLines != Int.MAX_VALUE) onOverflow(result.hasVisualOverflow)
         },
     )
+}
+
+// Degraded watch layout while metadata retries: a calm panel where the
+// description / Up-next rail would be, never an error page. The video
+// keeps playing behind it and the loop behind it keeps trying.
+@Composable
+private fun MetaPendingPanel(message: String, error: String?, onRetry: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(YtSurfaceHi)
+            .padding(12.dp),
+    ) {
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = YtText)
+        if (!error.isNullOrBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(error, color = YtMuted, fontSize = 12.sp)
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            TextButton(onClick = onRetry) { Text("Retry details") }
+        }
+    }
 }
 
 // Shimmer-free placeholders shaped like real comment rows. Three of them fill
