@@ -388,6 +388,15 @@ class StreamResolver(private val http: OkHttpClient) {
                 } catch (e: Exception) {
                     misses[videoId] = System.currentTimeMillis()
                     throw if (e is IOException) e else IOException(e.message ?: "Couldn't resolve a stream", e)
+                } catch (e: LinkageError) {
+                    // A library binary-linked against a java.* API this device
+                    // lacks (NoSuchMethodError and kin are Errors, not
+                    // Exceptions) must surface as a failed resolve the player
+                    // can report and retry — never as a dead process. This
+                    // is exactly how an un-desugared extractor call used to
+                    // kill the app the moment any video was tapped.
+                    misses[videoId] = System.currentTimeMillis()
+                    throw IOException(e.message ?: "Couldn't resolve a stream", e)
                 }
             }
         }
