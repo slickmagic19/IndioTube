@@ -836,15 +836,20 @@ class PlaybackController(
     // this usually lands within the first second: the video plays on the
     // chosen rung instead of opening the single-file Auto and swapping over.
     private fun applyDefaultQuality(c: MediaController, idx: Int, video: VideoItem) {
-        val preferred = prefs.defaultQualityHeight.value ?: return
+        val preferred = prefs.defaultQualityHeight.value
         val resolver = container?.resolver ?: return
         scope.launch {
             val ladder = withContext(Dispatchers.IO) {
                 runCatching { resolver.qualities(video.videoId) }.getOrNull()
             } ?: return@launch
-            // A video this rung cannot improve on is already on the right
-            // stream - swapping would only rebuild the same source.
-            if (ladder.playsAutoStream(preferred)) return@launch
+            // Already on the right stream: with a preferred rung, when that
+            // rung is what Auto plays; with plain Auto, when a single-file
+            // stream exists for Auto to open. When YouTube offers no muxed
+            // file at all, an Auto item must swap to the merged fallback
+            // rung (target() with a null height) or it can never start -
+            // it would sit in the error handler's reconnect loop instead.
+            if (preferred != null && ladder.playsAutoStream(preferred)) return@launch
+            if (preferred == null && ladder.auto != null) return@launch
             // A rung the user picked by hand always wins, however late the
             // ladder lands, and so does a video that has moved on.
             if (_qualityHeight.value != null) return@launch
@@ -1062,9 +1067,11 @@ class PlaybackController(
         val startVideo = videos.getOrNull(startIndex)
         val preferred = prefs.defaultQualityHeight.value
         val ladder = startVideo?.let { container?.resolver?.cachedQualities(it.videoId) }
-        val startUri = if (startVideo != null && ladder != null && preferred != null &&
-            !ladder.playsAutoStream(preferred)
+        val startUri = if (startVideo != null && ladder != null &&
+            (preferred == null || ladder.auto == null || !ladder.playsAutoStream(preferred))
         ) {
+            // target() with a null height is the plain Auto URI when a muxed
+            // file exists, and the merged fallback rung when none does.
             QualityUris.target(startVideo.videoId, preferred, ladder)
         } else {
             null

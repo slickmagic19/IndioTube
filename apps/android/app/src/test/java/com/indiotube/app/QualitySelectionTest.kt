@@ -164,6 +164,54 @@ class QualitySelectionTest {
         )
     }
 
+    // YouTube increasingly serves no single-file (muxed) stream at all, only
+    // separate video+audio files. Plain Auto must then open the merged
+    // fallback rung — opening the muxed Auto URI can never start (the
+    // "stuck reconnecting" failure this pins).
+    private val muxedless = VideoQualities(
+        options = listOf(
+            option(1080),
+            option(720),
+            option(480),
+            option(360),
+        ),
+        auto = null,
+        audio = stream(0, "audio/mp4"),
+    )
+
+    @Test
+    fun autoTargetFallsBackToTheMergedBestWithoutMuxed() {
+        assertEquals(1080, muxedless.autoOption?.height)
+        assertEquals(
+            "indio://merge/abc123?h=1080",
+            QualityUris.target("abc123", null, muxedless),
+        )
+    }
+
+    @Test
+    fun explicitHeightStillMapsOntoMergedWithoutMuxed() {
+        assertEquals(
+            "indio://merge/abc123?h=720",
+            QualityUris.target("abc123", 720, muxedless),
+        )
+    }
+
+    @Test
+    fun autoWarmupFallsBackToTheMergedPairWithoutMuxed() {
+        assertEquals(
+            listOf("https://example.com/1080", "https://example.com/0"),
+            playbackWarmStreams(muxedless, null).map { it.url },
+        )
+    }
+
+    @Test
+    fun playsAutoStreamWithoutMuxedOnlyMatchesTheFallbackRung() {
+        assertTrue("no default is Auto", muxedless.playsAutoStream(null))
+        assertTrue("the fallback rung itself changes nothing", muxedless.playsAutoStream(1080))
+        assertFalse("a lower rung is a real switch", muxedless.playsAutoStream(720))
+        assertFalse("a lower rung is a real switch", muxedless.playsAutoStream(480))
+    }
+
     @Test
     fun targetIsNullOnlyWhenTheRungHasNoSource() {
         val broken = VideoQualities(

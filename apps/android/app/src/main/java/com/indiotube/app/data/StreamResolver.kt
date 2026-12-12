@@ -110,6 +110,12 @@ data class VideoQualities(
 ) {
     val bestHeight: Int get() = auto?.height ?: options.firstOrNull()?.height ?: 0
 
+    // The rung plain Auto plays when YouTube offers no single-file (muxed)
+    // stream at all — increasingly the only kind served: the highest
+    // video-only rung, paired with the audio track by the merged source.
+    // Null only when the ladder has no video-only stream either.
+    val autoOption: QualityOption? get() = options.firstOrNull { it.videoOnly != null }
+
     // Highest quality at or below the requested height, else the lowest
     // available one, so a stale preference never leaves playback without a
     // source.
@@ -192,25 +198,41 @@ internal fun playbackWarmStreams(
     qualities: VideoQualities,
     height: Int?,
 ): List<ResolvedStream> {
-    if (height == null) return listOfNotNull(qualities.auto)
+    if (height == null) {
+        qualities.auto?.let { return listOf(it) }
+        // No single file to warm: warm the merged pair Auto will open.
+        return qualities.autoOption?.playbackStreams(qualities.audio) ?: emptyList()
+    }
     val option = qualities.nearest(height) ?: return emptyList()
     return option.playbackStreams(qualities.audio)
 }
 
 // True when the rung a default-quality preference resolves to is exactly the
-// stream plain Auto already plays (the best single file). A video that offers
+// stream plain Auto already plays (the best single file, or — when no muxed
+// file exists at all — the merged fallback rung). A video that offers
 // nothing better than Auto is then already starting on the right stream, and
 // swapping would only rebuild the same source for no visible change.
 internal fun VideoQualities.playsAutoStream(height: Int?): Boolean {
     if (height == null) return true
-    val best = auto ?: return true
     val rung = nearest(height) ?: return true
-    return rung.height == best.height && rung.muxed != null
+    val best = auto
+    return if (best != null) {
+        rung.height == best.height && rung.muxed != null
+    } else {
+        // No muxed file exists, so Auto plays the merged fallback rung:
+        // only that exact rung counts as "already on Auto". (Answering true
+        // here unconditionally once skipped every default-quality swap and
+        // left Auto items — which have no single file to open — stuck
+        // reconnecting forever.)
+        val fallback = autoOption ?: return true
+        rung.height == fallback.height && rung.videoOnly != null
+    }
 }
 
 // The player URIs a quality selection maps to. Pure strings on purpose so the
 // mapping is unit-testable without Android:
-//   auto            -> indio://stream/{id}                (best muxed file)
+//   auto            -> indio://stream/{id}                (best muxed file; the
+//                        merged fallback rung when no muxed file exists)
 //   muxed quality   -> indio://stream/{id}?type=muxed&h=N  (one file)
 //   merged quality  -> indio://merge/{id}?h=N              (video + audio)
 object QualityUris {
@@ -225,7 +247,15 @@ object QualityUris {
     // Null means the requested height has no playable source at all, in which
     // case the player must keep what it has instead of switching blindly.
     fun target(videoId: String, height: Int?, qualities: VideoQualities): String? {
-        if (height == null) return auto(videoId)
+        if (height == null) {
+            if (qualities.auto != null) return auto(videoId)
+            // YouTube increasingly serves no single-file stream at all:
+            // Auto must open the merged fallback rung, because the plain
+            // stream URI resolves through the (missing) muxed file and can
+            // never start.
+            val fallback = qualities.autoOption ?: return auto(videoId)
+            return merged(videoId, fallback.height)
+        }
         val option = qualities.nearest(height) ?: return null
         return when {
             option.muxed != null -> muxed(videoId, option.height)

@@ -209,3 +209,41 @@ client with a 15 s connect budget. Parity with the desktop fix:
   unit tests + release build, not on-device UI. The Compose changes are
   additive (two panels + loop wiring) and compile against the same
   patterns the file already uses.
+
+## Goal 12 — Android videos stuck "reconnecting" at Auto (v0.1.51 / 0.1.40)
+
+Reported against 0.1.39 on a real device: most videos sat on a black
+player looping through "Reconnecting…" while metadata/UI were fine.
+Logcat root cause: `IOException: This video has no downloadable stream
+without ads` from `StreamResolver.resolveBlocking` — YouTube now serves
+no single-file (muxed) stream, only separate video+audio files, so the
+plain-Auto URI (`qualities.auto == null`) could never resolve and the
+error handler's reconnect loop ran forever. Manual quality picks worked
+because they use the merged (video+audio) path. Corroborated by the
+long-standing `LiveNetworkTest.qualityLaddersArePerVideo` premise
+failure: live ladders now extract fine but `auto == null`.
+
+Fix (URI-selection level, since one DataSource cannot merge):
+
+- `VideoQualities.autoOption` — highest video-only rung; the rung Auto
+  plays when no muxed file exists.
+- `QualityUris.target(id, null, ladder)` falls back to the merged
+  fallback URI when `auto == null` (was: always the muxed Auto URI).
+- `playbackWarmStreams(null)` warms the merged pair in that case.
+- `playsAutoStream` no longer answers "already Auto" unconditionally
+  when `auto == null` — only the exact fallback rung counts (that
+  unconditional true also silently skipped every default-quality swap).
+- `PlaybackController.applyDefaultQuality` now runs for plain Auto too
+  and swaps the item to the merged fallback when needed; `buildItems`
+  opens a freshly tapped/start video on the ladder-aware URI.
+
+**Verification (on device, TECNO KI5k, `adb install -r`):**
+- Cold start, data cleared (plain Auto), search → tap → plays at Auto
+  (quality button reads "Auto"), frames + captions rendering, 0
+  playback errors in logcat; manual 720p merged playback also clean.
+- New unit tests (4, muxedless ladder in `QualitySelectionTest`) pass;
+  full Android suite 356 tests — sole failure was the pre-existing
+  live premise test, updated to the muxedless reality (best stream =
+  muxed file or fallback rung) and passing on re-run.
+- Desktop unchanged apart from the version bump (0.1.51); Android
+  0.1.40 (code 140).

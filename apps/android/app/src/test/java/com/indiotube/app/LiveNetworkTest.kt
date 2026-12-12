@@ -417,12 +417,17 @@ class LiveNetworkTest {
         val first = resolver.qualities(videoId)
         val second = resolver.qualities("9bZkp7q19f0")
 
-        assertNotNull(first.auto)
-        assertNotNull(second.auto)
+        // YouTube increasingly serves no single-file (muxed) stream, so the
+        // playable "best" track of a ladder is the muxed file when one
+        // exists and otherwise the merged fallback rung's video track.
+        val firstBest = first.auto ?: first.autoOption?.videoOnly
+        val secondBest = second.auto ?: second.autoOption?.videoOnly
+        assertNotNull("first ladder has a best stream", firstBest)
+        assertNotNull("second ladder has a best stream", secondBest)
         assertTrue("ladders expected for both videos", first.options.isNotEmpty() && second.options.isNotEmpty())
         assertTrue(
-            "different videos must resolve different muxed streams",
-            first.auto!!.url != second.auto!!.url,
+            "different videos must resolve different best streams",
+            firstBest!!.url != secondBest!!.url,
         )
 
         val firstVideoTrack = first.options.firstNotNullOfOrNull { it.videoOnly }
@@ -436,7 +441,7 @@ class LiveNetworkTest {
 
         // The cache is also allowed to exist, as long as it stays per video.
         val cached = resolver.qualities(videoId)
-        assertEquals(first.auto!!.url, cached.auto!!.url)
+        assertEquals(firstBest!!.url, (cached.auto ?: cached.autoOption?.videoOnly)!!.url)
         assertEquals(first.options.map { it.height }, cached.options.map { it.height })
     }
 
