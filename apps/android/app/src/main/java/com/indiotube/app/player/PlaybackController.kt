@@ -87,6 +87,18 @@ class PlaybackController(
     private val _buffering = MutableStateFlow(false)
     val buffering: StateFlow<Boolean> = _buffering.asStateFlow()
 
+    // The current item played to its end and nothing has moved away from it
+    // yet (a seek, a replay, the next item). While this is set, the watch
+    // page shows the end screen instead of a play button: play() on an
+    // ended player restarts the video from zero, which is exactly the
+    // silent replay the end screen exists to prevent. `sawPlaying` is the
+    // latch isEndedPlayback consults: with pause-at-end the player stays
+    // READY at the final position, so a pause there only counts as an end
+    // when playback actually carried the position there.
+    private val _ended = MutableStateFlow(false)
+    val ended: StateFlow<Boolean> = _ended.asStateFlow()
+    private var sawPlaying = false
+
     private val _position = MutableStateFlow(0L)
     val position: StateFlow<Long> = _position.asStateFlow()
 
@@ -170,6 +182,14 @@ class PlaybackController(
     // before anything is shown to the viewer.
     private var streamRetryAttempts = 0
 
+    // The silent-stall watchdog (see PlaybackStallWatchdog): a loader that
+    // hangs without erroring never reaches onPlayerError, so the poll
+    // watches for playhead/buffered silence and escalates — reseek, item
+    // rebuild, stream step-down, then an honest paused error — instead of
+    // leaving the spinner turning forever.
+    private val stallWatchdog = PlaybackStallWatchdog()
+    private var stallStepDownInFlight = false
+
     // What is actually attached to the playing item. Media items that cross
     // the MediaSession boundary arrive without their local configuration
     // (subtitle configs included), so the controller cannot use the item it
@@ -224,8 +244,10 @@ class PlaybackController(
                 _position.value = c.currentPosition.coerceAtLeast(0)
                 val d = c.duration
                 _duration.value = if (d > 0) d else 0
+                updateEnded(c)
                 maybeStartUpNext(c)
                 trackWatchTime(c)
+                checkPlaybackStall(c)
                 // remember watch progress ~every 5s while playing
                 if (c.isPlaying) {
                     val now = System.currentTimeMillis()
@@ -238,6 +260,30 @@ class PlaybackController(
                     }
                 }
             }
+        }
+    }
+
+    // Re-derives the ended state on the 500ms tick (see isEndedPlayback).
+    // Leaving the end zone clears both the state and the latch, so the next
+    // arrival at the end has to be played into rather than seeked into
+    // while paused.
+    private fun updateEnded(c: MediaController) {
+        if (c.isPlaying) sawPlaying = true
+        val pos = c.currentPosition.coerceAtLeast(0)
+        val dur = if (c.duration > 0) c.duration else 0L
+        val nowEnded = isEndedPlayback(
+            positionMs = pos,
+            durationMs = dur,
+            isPlaying = c.isPlaying,
+            playerEnded = c.playbackState == Player.STATE_ENDED,
+            wasPlaying = sawPlaying,
+            isLive = _queue.value.getOrNull(c.currentMediaItemIndex)?.isLive == true,
+        )
+        if (nowEnded) {
+            _ended.value = true
+        } else {
+            _ended.value = false
+            if (!atEndOfItem(pos, dur)) sawPlaying = false
         }
     }
 
@@ -272,6 +318,8 @@ class PlaybackController(
                 val id = mediaItem?.mediaId
                 val newVideo = id != null && id != lastMediaId
                 if (newVideo) {
+                    _ended.value = false
+                    sawPlaying = false
                     // A session belongs to one video: close it before the next
                     // item's tick starts accumulating.
                     endWatchSession()
@@ -307,6 +355,18 @@ class PlaybackController(
             override fun onPlayerError(error: PlaybackException) {
                 val idx = c.currentMediaItemIndex
                 val video = _queue.value.getOrNull(idx)
+                // A failure reported at the very end (the stream running dry
+                // as the video finishes) must not rebuild and replay the
+                // item: it is over, and the ended screen owns what is next.
+                if (_ended.value || isEndedPlayback(
+                        positionMs = c.currentPosition.coerceAtLeast(0),
+                        durationMs = if (c.duration > 0) c.duration else 0L,
+                        isPlaying = c.isPlaying,
+                        playerEnded = c.playbackState == Player.STATE_ENDED,
+                        wasPlaying = sawPlaying,
+                        isLive = video?.isLive == true,
+                    )
+                ) return
                 val qualities = currentQualities
                 val active = _qualityHeight.value
 
@@ -391,6 +451,152 @@ class PlaybackController(
         _error.value = null
     }
 
+    // Runs on the 500ms poll. Feeds the stall watchdog and carries out its
+    // verdict; see PlaybackStallWatchdog for the ladder. Every rung keeps
+    // the viewer's position and quality intent, and the last rung pauses
+    // with an explanation instead of buffering forever.
+    private fun checkPlaybackStall(c: MediaController) {
+        val idx = c.currentMediaItemIndex
+        if (idx < 0) return
+        val video = _queue.value.getOrNull(idx) ?: return
+        val action = stallWatchdog.onSample(
+            StallSample(
+                nowMs = System.currentTimeMillis(),
+                positionMs = c.currentPosition.coerceAtLeast(0),
+                bufferedMs = c.bufferedPosition.coerceAtLeast(0),
+                signature = "${video.videoId}|${currentStreamUrl.orEmpty()}",
+                shouldBePlaying = c.playWhenReady,
+                isPlaying = c.isPlaying,
+                isEnded = _ended.value,
+            ),
+        ) ?: return
+        val position = c.currentPosition.coerceAtLeast(0)
+        when (action) {
+            StallAction.RESEEK -> {
+                // Seek to where we already are: ExoPlayer treats it as a
+                // fresh seek, abandoning the stuck loader and reopening
+                // the segment on a new connection.
+                c.seekTo(idx, position)
+                if (c.playbackState == Player.STATE_IDLE) c.prepare()
+                c.play()
+            }
+            StallAction.REPLACE_ITEM -> replaceCurrentItemForStall(c, idx, video, position)
+            StallAction.STEP_DOWN -> if (!stepDownAfterStall(c, idx, video)) {
+                giveUpAfterStall(c, idx, video)
+            }
+        }
+    }
+
+    // Rebuilds the current item in place (same URI, same position): a new
+    // period with fresh loaders, for when a same-position seek was not
+    // enough to abandon whatever the old loader wedged on.
+    private fun replaceCurrentItemForStall(
+        c: MediaController,
+        idx: Int,
+        video: VideoItem,
+        positionMs: Long,
+    ) {
+        if (idx !in 0 until c.mediaItemCount) return
+        val current = c.getMediaItemAt(idx)
+        if (current.mediaId != video.videoId) return
+        replacingItem = true
+        try {
+            c.replaceMediaItem(idx, current.buildUpon().build())
+            c.seekTo(idx, positionMs)
+            if (c.playbackState == Player.STATE_IDLE) c.prepare()
+        } finally {
+            replacingItem = false
+        }
+        if (c.playWhenReady) c.play()
+    }
+
+    // The watchdog's last rung before giving up: walk down the quality
+    // ladder exactly like the error handler does (each rung is a different
+    // file/CDN edge), and when the ladder on hand is spent, resolve a
+    // fresh one — freshly minted URLs are often the whole fix. Returns
+    // false only when nothing at all can be tried.
+    private fun stepDownAfterStall(c: MediaController, idx: Int, video: VideoItem): Boolean {
+        if (stallStepDownInFlight) {
+            stallWatchdog.postpone(System.currentTimeMillis())
+            return true
+        }
+        val qualities = currentQualities
+        val active = _qualityHeight.value
+        if (qualities != null && active != null &&
+            qualityFallbackAttempts < qualities.options.size + 1
+        ) {
+            qualityFallbackAttempts += 1
+            val lower = qualities.below(active)
+            _error.value = if (lower != null) {
+                "Playback stalled — switching to ${lower.label}"
+            } else {
+                "Playback stalled — switching to Auto"
+            }
+            scope.launch { applyQuality(c, idx, video, qualities, lower?.height) }
+            return true
+        }
+        val resolver = container?.resolver ?: return false
+        stallStepDownInFlight = true
+        scope.launch {
+            try {
+                val ladder = withContext(Dispatchers.IO) {
+                    runCatching { resolver.qualities(video.videoId, true) }.getOrNull()
+                }
+                // The viewer moved on while resolving: leave the new
+                // item (and its watchdog signature) alone.
+                if (controller !== c ||
+                    _queue.value.getOrNull(idx)?.videoId != video.videoId ||
+                    c.getMediaItemAt(idx)?.mediaId != video.videoId
+                ) return@launch
+                if (ladder == null) {
+                    giveUpAfterStall(c, idx, video)
+                    return@launch
+                }
+                currentQualities = ladder
+                val curActive = _qualityHeight.value
+                val target = if (curActive != null) {
+                    ladder.below(curActive)
+                } else {
+                    ladder.options.getOrNull(1) ?: ladder.options.firstOrNull()
+                }
+                when {
+                    target != null && qualityFallbackAttempts < ladder.options.size + 1 -> {
+                        qualityFallbackAttempts += 1
+                        _error.value = "Playback stalled — switching to ${target.label}"
+                        applyQuality(c, idx, video, ladder, target.height)
+                    }
+                    target == null && qualityFallbackAttempts < ladder.options.size + 1 -> {
+                        // Auto-only ladder (or already on the lowest rung):
+                        // the refresh above already cached freshly minted
+                        // URLs, so a rebuilt item opens them on its first
+                        // load. Bounded like every other rung: when the
+                        // budget is spent the else below gives up instead
+                        // of rebuilding the same item forever.
+                        qualityFallbackAttempts += 1
+                        _error.value = "Reconnecting…"
+                        replaceCurrentItemForStall(c, idx, video, c.currentPosition.coerceAtLeast(0))
+                    }
+                    else -> giveUpAfterStall(c, idx, video)
+                }
+            } finally {
+                stallStepDownInFlight = false
+            }
+        }
+        return true
+    }
+
+    // The last rung: stop the spinner honestly. The item stays where it
+    // was, paused on its last frame with the play affordance back;
+    // pressing play resets the watchdog (see togglePlayPause) and tries
+    // the whole ladder again.
+    private fun giveUpAfterStall(c: MediaController, idx: Int, video: VideoItem) {
+        if (_queue.value.getOrNull(idx)?.videoId != video.videoId) return
+        stallWatchdog.markGaveUp()
+        _error.value = "The stream stopped loading. Check your connection, then press play to try again."
+        c.pause()
+        _buffering.value = false
+    }
+
     // The URI whose request failed, walking the cause chain of a playback
     // error down to the http data source exception that carries the data spec.
     private fun errorFailingUri(error: Throwable): Uri? {
@@ -418,10 +624,13 @@ class PlaybackController(
         val start = startIndex.coerceIn(0, videos.lastIndex)
         _queue.value = videos
         _index.value = start
+        _ended.value = false
+        sawPlaying = false
         _explicit.value = emptySet()
         _qualityHeight.value = null
         currentQualities = null
         qualityFallbackAttempts = 0
+        stallWatchdog.reset()
         lastMediaId = null
         _subtitle.value = null
         captionRetryAttempted = false
@@ -564,10 +773,17 @@ class PlaybackController(
     }
 
     fun togglePlayPause() {
+        // At the end, play() restarts the video from zero. The ended
+        // screen's Replay button is the deliberate way back.
+        if (_ended.value) return
         val c = controller ?: return
         if (c.isPlaying) {
             c.pause()
         } else {
+            // The viewer explicitly asked to play again (including after
+            // the stall watchdog gave up and paused): fresh recovery
+            // budget instead of inheriting the old escalation.
+            stallWatchdog.reset()
             if (c.playbackState == Player.STATE_IDLE) c.prepare()
             c.play()
         }
@@ -670,13 +886,26 @@ class PlaybackController(
 
     fun seekTo(ms: Long) {
         cancelUpNext()
+        _ended.value = false
         controller?.seekTo(ms)
     }
 
     fun seekBy(deltaMs: Long) {
         val c = controller ?: return
         cancelUpNext()
+        _ended.value = false
         c.seekTo((c.currentPosition + deltaMs).coerceAtLeast(0))
+    }
+
+    // The end screen's Replay: the one deliberate way back to the start
+    // after a natural end. Everything automatic stands down while ended;
+    // this is the user asking for the restart explicitly.
+    fun replay() {
+        val c = controller ?: return
+        _ended.value = false
+        sawPlaying = false
+        c.seekTo(0)
+        c.play()
     }
 
     // Press "Play now" on the Up next card: skip the rest of the countdown.

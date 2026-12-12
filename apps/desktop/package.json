@@ -1,7 +1,7 @@
 {
   "name": "indiotube-desktop",
   "private": true,
-  "version": "0.1.52",
+  "version": "0.1.53",
   "description": "IndioTube — ad-free YouTube desktop player with phone sync (Tauri + Rust).",
   "author": "IndioTube",
   "scripts": {

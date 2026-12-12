@@ -6,7 +6,7 @@
 //  - a failed session used to leave the pump interval and the element
 //    listeners running for the rest of the app session.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FETCH_ATTEMPTS, MseSession, type FetchRange, type TrackIndex } from '../src/player/mse';
+import { FETCH_ATTEMPTS, fetchTimeoutMs, MseSession, type FetchRange, type TrackIndex } from '../src/player/mse';
 
 const SOURCE = {
   video: 'https://example.test/v',
@@ -31,6 +31,8 @@ class FakeSourceBuffer {
   removed: Array<[number, number]> = [];
   /** How many coming appends fail the way a full buffer does. */
   failAppends = 0;
+  /** Accept the bytes but never fire `updateend`: a wedged update. */
+  hangAppends = false;
   buffered = { length: 0, start: (_i: number) => 0, end: (_i: number) => 0 };
   private listeners = new Map<string, Set<() => void>>();
 
@@ -49,6 +51,7 @@ class FakeSourceBuffer {
       throw new DOMException('buffer is full', 'QuotaExceededError');
     }
     this.appended.push(data);
+    if (this.hangAppends) return;
     // Real SourceBuffer updates finish asynchronously; so does this one.
     queueMicrotask(() => this.emit('updateend'));
   }
@@ -345,6 +348,45 @@ describe('keeping the pipe full', () => {
 
     expect(errors).toEqual([]);
     expect(internals.tracks[0].next).toBe(3);
+  });
+});
+
+describe('a fetch or append that never answers', () => {
+  it('fails the session instead of pumping forever when a range fetch hangs', async () => {
+    const { session, start, fetchRange, errors } = rig();
+    // The fetch neither resolves nor rejects, and ignores the abort signal:
+    // only the session's own deadline can end the attempt.
+    fetchRange.mockImplementation(() => new Promise(() => undefined));
+    (session as unknown as { fetchDeadlineMs: () => number }).fetchDeadlineMs = () => 10;
+    start([new FakeSourceBuffer(), new FakeSourceBuffer()], 40);
+
+    (session as unknown as { pump(): void }).pump();
+
+    await vi.waitFor(() => expect(errors).toEqual(['stream segment timed out']), { timeout: 3000, interval: 10 });
+    // Every attempt was abandoned and retried, never left pending: the
+    // session failed into the player's fallback instead of spinning.
+    expect(fetchRange).toHaveBeenCalledTimes(FETCH_ATTEMPTS);
+  });
+
+  it('fails the session when a SourceBuffer update never ends', async () => {
+    const videoSb = new FakeSourceBuffer();
+    videoSb.hangAppends = true;
+    const { session, start, errors } = rig();
+    (session as unknown as { appendDeadlineMs: number }).appendDeadlineMs = 30;
+    start([videoSb, new FakeSourceBuffer()], 40);
+
+    (session as unknown as { pump(): void }).pump();
+
+    await vi.waitFor(() => expect(errors).toEqual(['stream append failed']), { timeout: 3000, interval: 10 });
+  });
+
+  it('sizes segment deadlines by range length, with a cap', () => {
+    expect(fetchTimeoutMs(0)).toBe(5000);
+    expect(fetchTimeoutMs(Number.NaN)).toBe(5000);
+    expect(fetchTimeoutMs(256 * 1024)).toBe(6000);
+    expect(fetchTimeoutMs(2 * 1024 * 1024)).toBe(9000);
+    expect(fetchTimeoutMs(8 * 1024 * 1024)).toBe(21000);
+    expect(fetchTimeoutMs(1024 * 1024 * 1024)).toBe(30000);
   });
 });
 

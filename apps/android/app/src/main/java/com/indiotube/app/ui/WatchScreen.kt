@@ -65,6 +65,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
@@ -91,6 +92,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -200,6 +203,7 @@ fun WatchScreen(
     val video = playingVideo ?: videoArg
     val playing by player.playing.collectAsState()
     val upNext by player.upNext.collectAsState()
+    val ended by player.ended.collectAsState()
 
     val buffering by player.buffering.collectAsState()
     val position by player.position.collectAsState()
@@ -1286,8 +1290,10 @@ fun WatchScreen(
             }
 
             // big play button while paused (only with chrome hidden — the
-            // chrome itself shows YouTube-style centre controls)
-            if (!membersOnly && !playing && !buffering && !controlsVisible) {
+            // chrome itself shows YouTube-style centre controls). At the end
+            // it is replaced by the end screen below: pressing play there
+            // would restart the video from zero.
+            if (!membersOnly && !playing && !buffering && !controlsVisible && !ended) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Icon(
                         Icons.Filled.PlayArrow,
@@ -1299,6 +1305,46 @@ fun WatchScreen(
                             .clickable { player.togglePlayPause() }
                             .padding(6.dp),
                     )
+                }
+            }
+
+            // End screen: shown once the video finished and nothing moved
+            // away from the end. Replay is the deliberate way back to the
+            // start. Hidden while the Up next countdown card is up — that
+            // card owns the end then.
+            if (ended && upNext == null && !playing && !buffering && !membersOnly) {
+                Box(
+                    Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.padding(24.dp),
+                    ) {
+                        Text(
+                            "Video ended",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { player.replay() }) {
+                                Icon(
+                                    Icons.Filled.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Replay")
+                            }
+                            if (queueIndex >= 0 && queueIndex < queue.lastIndex) {
+                                OutlinedButton(onClick = { player.next() }) {
+                                    Text("Next video", color = Color.White)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (buffering && !membersOnly) {

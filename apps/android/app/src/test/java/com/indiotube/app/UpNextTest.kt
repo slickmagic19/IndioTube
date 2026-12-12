@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performClick
 import com.indiotube.app.data.VideoItem
 import com.indiotube.app.player.UpNextState
 import com.indiotube.app.player.atEndOfItem
+import com.indiotube.app.player.isEndedPlayback
 import com.indiotube.app.player.shouldStartAutoplayCountdown
 import com.indiotube.app.ui.UpNextCard
 import org.junit.Assert.assertFalse
@@ -71,6 +72,33 @@ class UpNextTest {
         assertFalse("middle of the video", should(position = 50_000))
         assertFalse("already counting down", should(pending = true))
         assertFalse("a paused live stream is not an ended video", should(live = true))
+    }
+
+    @Test
+    fun endedPlaybackNeedsAFinishedVideoNotJustAPauseNearTheEnd() {
+        fun ended(
+            position: Long = 100_000,
+            duration: Long = 100_000,
+            playing: Boolean = false,
+            playerEnded: Boolean = false,
+            wasPlaying: Boolean = true,
+            live: Boolean = false,
+        ) = isEndedPlayback(position, duration, playing, playerEnded, wasPlaying, live)
+
+        // Played into the end and paused there (pause-at-end keeps the
+        // player READY at the final position).
+        assertTrue(ended())
+        // The player reporting STATE_ENDED is an end on its own.
+        assertTrue(ended(wasPlaying = false, playerEnded = true))
+        assertFalse("still playing through the end zone", ended(playing = true))
+        assertFalse("paused mid-video", ended(position = 50_000))
+        assertFalse(
+            "seeked to the end while paused, never played",
+            ended(wasPlaying = false),
+        )
+        assertFalse("a live stream never ends", ended(live = true))
+        assertFalse("unknown duration", ended(duration = 0))
+        assertFalse("just outside the tolerance", ended(position = 98_000))
     }
 
     @Test

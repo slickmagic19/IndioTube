@@ -40,3 +40,24 @@ fun shouldStartAutoplayCountdown(
     !alreadyPending &&
     !isLive &&
     atEndOfItem(positionMs, durationMs)
+
+// Whether the current item has finished playing, as opposed to merely being
+// paused near its end. The player-reported end (STATE_ENDED, reached when
+// pause-at-end is off) counts on its own; the position path additionally
+// needs evidence the video was actually playing, so scrubbing to the last
+// frame while paused does not masquerade as a natural end. This is the
+// state that keeps every auto-resume/retry path from restarting a finished
+// video: play() on an ended player seeks back to zero.
+fun isEndedPlayback(
+    positionMs: Long,
+    durationMs: Long,
+    isPlaying: Boolean,
+    playerEnded: Boolean,
+    wasPlaying: Boolean,
+    isLive: Boolean = false,
+    toleranceMs: Long = 750L,
+): Boolean {
+    if (isLive || isPlaying) return false
+    if (playerEnded) return true
+    return wasPlaying && atEndOfItem(positionMs, durationMs, toleranceMs)
+}

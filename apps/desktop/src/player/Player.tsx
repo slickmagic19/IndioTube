@@ -17,6 +17,8 @@ import {
   cursorHidden,
 } from './controlsLogic';
 import { attemptPlay, shouldShowPlayerError } from './playStartLogic';
+import { canAutoResume, canRecoverStream, shouldShowEndedScreen, surfaceToggleAction } from './endedLogic';
+import { createStallWatchdogState, stallActionForSample } from './stallLogic';
 import { StatsForNerds } from './StatsForNerds';
 import { VolumeBooster, boostedPercent } from './volumeBoost';
 import { perfLite } from '../perf';
@@ -86,6 +88,15 @@ export function Player(props: PlayerProps) {
   // pointless re-extraction of a stream that already works.
   const [playBlocked, setPlayBlocked] = useState(false);
   const [playing, setPlaying] = useState(false);
+  // The video reached its end and nothing has moved the viewer away from it
+  // (a seek, a replay, the next video). While the ref is set, every
+  // "resume the paused element" path stands down: play() on an ended element
+  // restarts it from zero, which is exactly the silent replay the ended
+  // screen replaces. See endedLogic.ts.
+  const [ended, setEnded] = useState(false);
+  const endedRef = useRef(false);
+  const markEnded = useCallback(() => { endedRef.current = true; setEnded(true); }, []);
+  const clearEnded = useCallback(() => { endedRef.current = false; setEnded(false); }, []);
   const [now, setNow] = useState(0);
   const [duration, setDuration] = useState(0);
   const [buffered, setBuffered] = useState(0);
@@ -126,6 +137,11 @@ export function Player(props: PlayerProps) {
   // the video, so seeking back into one does not fight the viewer.
   const skippedRef = useRef<Set<string>>(new Set());
   const resumeRef = useRef<number>(0);
+  // A one-shot seek for the next two-element source: the MSE fallback and
+  // stream recovery land at the viewer's position, not at zero. Consumed
+  // by the srcs effect, which is the only place that knows the new element
+  // is ready for currentTime to be set.
+  const pendingSourceSeekRef = useRef<number | null>(null);
   const lastSaveRef = useRef<number>(0);
   // A seek issued while the audio element hasn't loaded yet is parked here
   // and applied once its metadata arrives - setting currentTime on a media
@@ -254,6 +270,9 @@ export function Player(props: PlayerProps) {
   const mseStartRef = useRef(0);
 
   const applySource = useCallback((src: StreamSrc, startAt?: number) => {
+    // A new source is a new playback, never a continuation of the end.
+    endedRef.current = false;
+    setEnded(false);
     playAttemptRef.current += 1;
     lastSrcRef.current = src;
     setSourceInfo((prev) => (
@@ -278,6 +297,7 @@ export function Player(props: PlayerProps) {
         audioCodec: src.audioCodec as string,
       });
     } else {
+      if (startAt != null && startAt > 0.05) pendingSourceSeekRef.current = startAt;
       setMseSrc(null);
       setSrcs(src);
     }
@@ -306,8 +326,22 @@ export function Player(props: PlayerProps) {
     // files with the fallback rather than showing no video at all.
     mseBlockedRef.current = true;
     setMseSrc(null);
+    if (endedRef.current) {
+      // The video already ended: loading the fallback files would restart
+      // it from zero under the ended screen. Leave the end alone.
+      setPlayBlocked(false);
+      setLoading(false);
+      return;
+    }
     const src = lastSrcRef.current;
-    if (src) setSrcs(src);
+    if (src) {
+      // Land the fallback where the viewer actually is: the MSE playhead
+      // still holds the position in this render, and the srcs effect
+      // consumes pendingSourceSeekRef once the new source is ready.
+      const pos = videoRef.current?.currentTime || 0;
+      if (pos > 0.05) pendingSourceSeekRef.current = pos;
+      setSrcs(src);
+    }
     setPlayBlocked(false);
     setLoading(false);
   }, []);
@@ -331,6 +365,7 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     let cancelled = false;
     playAttemptRef.current += 1;
+    clearEnded();
     setLoading(true);
     setError(null);
     setPlayBlocked(false);
@@ -493,6 +528,9 @@ export function Player(props: PlayerProps) {
   // longer. Only when all of that fails is an error shown, and even then the
   // Retry button starts a fresh ladder instead of a dead end.
   const recoverStream = useCallback(async () => {
+    // At the end there is nothing to recover: rebuilding the stream from
+    // the end position is a restart from zero in disguise.
+    if (!canRecoverStream(endedRef.current)) return;
     if (recoveryRef.current.videoId !== video.videoId) {
       recoveryRef.current = { videoId: video.videoId, tries: 0 };
     }
@@ -542,6 +580,11 @@ export function Player(props: PlayerProps) {
   // click-to-start state (never a fake stream error), and a genuine play
   // failure goes through the bounded stream recovery ladder.
   const playVideo = useCallback(async (v: HTMLVideoElement) => {
+    // An ended element must never be play()ed back to life by an automatic
+    // path: the browser restarts it from zero, which is the silent replay
+    // the ended screen exists to prevent. Explicit replay clears the ended
+    // state (and seeks to zero) before it gets here.
+    if (endedRef.current && v.ended) return 'interrupted';
     const attempt = ++playAttemptRef.current;
     const attemptVideoId = video.videoId;
     const isCurrent = () => playAttemptRef.current === attempt && videoIdRef.current === attemptVideoId;
@@ -593,6 +636,10 @@ export function Player(props: PlayerProps) {
     const a = audioRef.current;
     if (!v) return;
     if (v.paused) {
+      // At the end the surface toggle must not restart the video: play() on
+      // an ended element seeks to zero. The ended screen's Replay button is
+      // the deliberate way back (see replayFromStart).
+      if (surfaceToggleAction({ ended: endedRef.current, paused: true }) === 'none') return;
       if (a && srcs?.audio) {
         // After a paused seek the audio may still be muted; unmute before the
         // picture starts so the first word is not clipped.
@@ -633,7 +680,7 @@ export function Player(props: PlayerProps) {
     // lastSeekAt tells the tick this seek is settled, so it cannot re-mute
     // during its settle window right after the sound came back.
     if (!a.seeking && a.readyState >= 2) {
-      if (wasPlaying) {
+      if (wasPlaying && !endedRef.current) {
         a.muted = mutedRef.current;
         lastSeekRef.current = 0;
         playAudio(a, true);
@@ -658,7 +705,7 @@ export function Player(props: PlayerProps) {
       const ready = a.readyState >= 2 && !a.seeking;
       if (!ready) {
         a.muted = true;
-        if (v.paused) void playVideo(v);
+        if (canAutoResume(endedRef.current, v.paused)) void playVideo(v);
         return;
       }
       // The audio is confirmed at the new position: settle the tick so it
@@ -667,7 +714,7 @@ export function Player(props: PlayerProps) {
       // actually running.
       lastSeekRef.current = 0;
       a.muted = mutedRef.current;
-      const resumeVideo = () => { if (v.paused) void playVideo(v); };
+      const resumeVideo = () => { if (canAutoResume(endedRef.current, v.paused)) void playVideo(v); };
       playAudio(a, true).then(resumeVideo);
       window.setTimeout(resumeVideo, 500);
     };
@@ -684,11 +731,13 @@ export function Player(props: PlayerProps) {
     const pos = Math.max(0, Math.min(v.duration - 0.5, seconds));
     const wasPlaying = !v.paused;
     v.currentTime = pos;
+    // Scrubbing away from the end leaves the ended state behind.
+    clearEnded();
     lastSeekRef.current = Date.now();
     seekAudioInStep(pos, wasPlaying);
     lastNowUiRef.current = pos;
     setNow(pos);
-  }, [srcs]);
+  }, [srcs, clearEnded]);
 
   const switchQuality = useCallback(async (h: number | null, f: number | null = null) => {
     setHeight(h);
@@ -749,6 +798,23 @@ export function Player(props: PlayerProps) {
     }
   }, []);
 
+  // The ended screen's Replay: the one deliberate way back to the start
+  // after a natural end. Clearing the ended state first (and seeking both
+  // clocks to zero) is what lets this through the play guards that keep
+  // every automatic path from restarting an ended video.
+  const replayFromStart = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    clearEnded();
+    try { v.currentTime = 0; } catch { /* an ended element restarts on play() anyway */ }
+    const a = audioRef.current;
+    if (a && srcs?.audio) {
+      try { a.currentTime = 0; } catch { /* the sync tick realigns */ }
+      void playAudio(a, true);
+    }
+    void playVideo(v);
+  }, [clearEnded, playAudio, playVideo, srcs]);
+
   // Split streams are two files: starting the video first is exactly why the
   // first seconds had no sound and it faded in later. Wait (briefly) for the
   // audio to be able to start, then start both in the same tick.
@@ -772,7 +838,7 @@ export function Player(props: PlayerProps) {
       // tick later is what clipped the first fraction of a second of sound.
       a.muted = mutedRef.current;
       lastSeekRef.current = 0;
-      const resumeVideo = () => { if (v.paused) void playVideo(v); };
+      const resumeVideo = () => { if (canAutoResume(endedRef.current, v.paused)) void playVideo(v); };
       playAudio(a, true).then(resumeVideo);
       // Never leave the picture waiting when the audio is slow to start.
       window.setTimeout(resumeVideo, 500);
@@ -806,9 +872,17 @@ export function Player(props: PlayerProps) {
       // the clocks agree) instead of waiting for the first sync tick.
       if (srcs.audio) playAudio(a, false);
     v.load();
-    if (resumeRef.current > 0 && t < 1) {
+    const sourceSeek = pendingSourceSeekRef.current;
+    pendingSourceSeekRef.current = null;
+    const seekTarget = sourceSeek != null && sourceSeek > 0.05
+      ? sourceSeek
+      : (resumeRef.current > 0 && t < 1 ? resumeRef.current : 0);
+    if (seekTarget > 0) {
       const onMeta = () => {
-        const pos = Math.min(resumeRef.current, (v.duration || 0) - 5);
+        const limit = v.duration && Number.isFinite(v.duration)
+          ? Math.max(0, v.duration - 0.5)
+          : seekTarget;
+        const pos = Math.min(seekTarget, limit);
         v.currentTime = pos;
         pendingAudioSeek.current = pos;
         v.removeEventListener('loadedmetadata', onMeta);
@@ -990,8 +1064,10 @@ export function Player(props: PlayerProps) {
     const onLeave = () => {
       setPipActive(false);
       // Chromium can leave the element paused after the PiP window closes;
-      // pick playback back up where it was instead of a frozen frame.
-      if (wasPlayingBeforePip.current && v.paused) void playVideo(v);
+      // pick playback back up where it was instead of a frozen frame. An
+      // ended video stays ended, though: resuming it would restart it.
+      if (wasPlayingBeforePip.current && canAutoResume(endedRef.current, v.paused)) void playVideo(v);
+      wasPlayingBeforePip.current = false;
     };
     v.addEventListener('enterpictureinpicture', onEnter);
     v.addEventListener('leavepictureinpicture', onLeave);
@@ -1286,6 +1362,53 @@ export function Player(props: PlayerProps) {
     };
   }, [recoverStream, srcs]);
 
+  // The progress watchdog. The event-driven timer above only wakes when the
+  // element admits it is waiting; a chunk fetch or SourceBuffer append that
+  // never answers fires nothing, which is exactly the endless spinner this
+  // guards against. Sampling the playhead, the buffered edge and the MSE
+  // session's byte count every half second catches those silences too:
+  // first escalation drops MSE for the two-element fallback at the same
+  // position, later ones run the bounded stream-recovery ladder (which
+  // ends in a Retry-able error, never in another spinner).
+  const stallWatchdogRef = useRef(createStallWatchdogState());
+  useEffect(() => {
+    const tick = () => {
+      const v = videoRef.current;
+      if (!v) return;
+      const session = mseSessionRef.current;
+      const sample = {
+        nowMs: Date.now(),
+        currentTime: v.currentTime || 0,
+        bufferedEnd: v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0,
+        fetchedBytes: session?.stats().fetchedBytes ?? 0,
+        readyState: v.readyState,
+      };
+      const signature = `${video.videoId}|${mseSrc?.video ?? ''}|${mseSrc?.audio ?? ''}|${srcs?.video ?? ''}|${srcs?.audio ?? ''}`;
+      // A paused element holding a ready frame is a viewer choice (or a
+      // blocked start with its own Retry), not a stall: sampling it as
+      // armed would keep "recovering" a frame the viewer is looking at.
+      const pausedReadyFrame = v.paused && v.readyState >= 2;
+      // Paused by the viewer (not merely not-yet-started: that still has
+      // `loading` up) is never a stall to recover from.
+      const userPaused = v.paused && !loading && !playing;
+      const trying = loading || buffering || playing || !v.paused || !!session;
+      const armed = !!(srcs || mseSrc || session)
+        && !error && !playBlocked
+        && !endedRef.current && !v.ended
+        && trying && !pausedReadyFrame && !userPaused;
+      const action = stallActionForSample(stallWatchdogRef.current, sample, {
+        signature,
+        armed,
+        mseAvailable: !!session && !mseBlockedRef.current,
+      });
+      if (action === 'mse-fallback') onMseError();
+      else if (action === 'recover') void recoverStream();
+    };
+    const id = window.setInterval(tick, 500);
+    tick();
+    return () => window.clearInterval(id);
+  }, [video.videoId, srcs, mseSrc, loading, buffering, playing, error, playBlocked, onMseError, recoverStream, mseSessionRef]);
+
   const sponsorNear = settings?.sponsorBlock ? sponsorSegmentNear(segments, now) : null;
   const showControls = `controls${controlsShown ? ' visible' : ''}`;
   const statsVideo = sourceInfo?.height ?? height;
@@ -1296,6 +1419,7 @@ export function Player(props: PlayerProps) {
   // Belt and braces on top of clearing stale state at every play event: an
   // error string must never be able to cover a running picture.
   const showErrorOverlay = shouldShowPlayerError({ playing, pipActive, error, playBlocked });
+  const showEndedScreen = shouldShowEndedScreen({ ended, playing, loading, pipActive, error, playBlocked });
   const playerErrorText = error ?? 'Playback was blocked — click the play button to start.';
 
   return (
@@ -1320,6 +1444,7 @@ export function Player(props: PlayerProps) {
           lastSeekRef.current = 0;
           const a = audioRef.current;
           const v = videoRef.current;
+          if (v && !v.ended) clearEnded();
           if (a && v && srcs?.audio) {
             // Re-align right after the video lands, then let the audio keep
             // fetching from the new offset (the tick unmutes when it is ready).
@@ -1342,6 +1467,7 @@ export function Player(props: PlayerProps) {
           if (v && duration === 0 && Number.isFinite(v.duration)) setDuration(v.duration);
         }}
         onPlay={() => {
+          clearEnded();
           setPlaying(true);
           setPlayBlocked(false);
           setError(null);
@@ -1361,7 +1487,7 @@ export function Player(props: PlayerProps) {
           playAttemptRef.current += 1;
           setPlaying(false); saveProgress();
         }}
-        onEnded={() => { saveProgress(); if (settings?.autoplay && queue.length > queueIndex + 1) onNext(); }}
+        onEnded={() => { markEnded(); wakeControls(); saveProgress(); if (settings?.autoplay && queue.length > queueIndex + 1) onNext(); }}
         onError={(e) => {
           // Code 1 is "aborted", which is normal while switching sources.
           if (e.currentTarget.error?.code === 1) return;
@@ -1479,10 +1605,25 @@ export function Player(props: PlayerProps) {
           </button>
         </div>
       )}
-      {!playing && !loading && !showErrorOverlay && !pipActive && (
+      {!playing && !loading && !showErrorOverlay && !pipActive && !showEndedScreen && (
         <button className="center-play" onClick={togglePlay} aria-label="Play video" title="Play">
           <PlayIcon size={64} />
         </button>
+      )}
+      {showEndedScreen && (
+        <div className="ended-overlay" role="status">
+          {video.thumbnail && <img src={thumbVariant(video.thumbnail, perfLite()) || undefined} alt="" aria-hidden="true" />}
+          <div className="ended-overlay-scrim" />
+          <div className="ended-box">
+            <div className="ended-title">Video ended</div>
+            <div className="ended-actions">
+              <button className="btn" onClick={replayFromStart}>Replay</button>
+              {queue.length > queueIndex + 1 && (
+                <button className="btn" onClick={onNext}>Next video</button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
       {skipHint && !miniMode && (
         <button className="skip-bn" onClick={() => {

@@ -269,6 +269,30 @@ export const FETCH_ATTEMPTS = 3;
 export const FETCH_RETRY_MS = 250;
 
 /**
+ * How long one range attempt may take before it is abandoned and retried.
+ * The proxy only answers once a whole range has arrived from the CDN, so a
+ * fetch that produces nothing for this long is hung, not slow: whatever is
+ * trickling reaches the player only after the range completes, and the
+ * playhead-proving watchdog in Player.tsx bounds the young-buffer case on
+ * top of this. Sized by range length (at a pessimistic 512 KiB/s) so a big
+ * chunk on a slow link is not mistaken for a stall, and capped so no single
+ * attempt can hold the pump hostage for long. Pinned by a unit test.
+ */
+export function fetchTimeoutMs(bytes: number): number {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  const estimate = 5000 + Math.ceil(safe / (512 * 1024)) * 1000;
+  return Math.min(30_000, Math.max(5000, estimate));
+}
+
+/**
+ * How long an append (including waiting for the SourceBuffer to go idle)
+ * may take before it counts as refused. A SourceBuffer update that never
+ * fires `updateend` used to park the pump forever: every retry waited on
+ * the same stuck update and no error ever reached the player.
+ */
+export const APPEND_TIMEOUT_MS = 5000;
+
+/**
  * Don't start a SourceBuffer `remove` for a sliver: every trim is an async
  * update that wakes the media pipeline and its decoder. Waiting until at least
  * this much has fallen out of the retained window keeps steady playback from
@@ -410,6 +434,9 @@ export class MseSession {
    * then on instead of pushing (and failing) the same segment every round.
    */
   private fillStopped = false;
+  /** Test seams: deadlines short enough for a unit test to wait out. */
+  private fetchDeadlineMs: ((bytes: number) => number) | null = null;
+  private appendDeadlineMs: number | null = null;
 
   /**
    * The element itself can fail (decoder error, MediaSource closed by the
@@ -632,19 +659,46 @@ export class MseSession {
 
   private async fetchBytes(url: string, start: number, endInclusive: number): Promise<ArrayBuffer> {
     let last: unknown = null;
+    const bytes = Math.max(0, endInclusive - start + 1);
+    const deadlineMs = this.fetchDeadlineMs ? this.fetchDeadlineMs(bytes) : fetchTimeoutMs(bytes);
     for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt += 1) {
       if (this.disposed) throw new Error('session disposed');
+      // One abort controller per attempt, linked to the session one: the
+      // deadline aborts just this attempt (and the race below abandons it
+      // even if the fetch implementation ignores the signal), while
+      // disposing the session still cancels whatever is in flight.
+      const attemptAbort = new AbortController();
+      const onSessionAbort = () => { try { attemptAbort.abort(); } catch { /* gone */ } };
+      if (this.abort.signal.aborted) onSessionAbort();
+      else this.abort.signal.addEventListener('abort', onSessionAbort, { once: true });
+      let timedOut = false;
+      let timer = 0;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = window.setTimeout(() => {
+          timedOut = true;
+          try { attemptAbort.abort(); } catch { /* gone */ }
+          reject(new Error('stream segment timed out'));
+        }, deadlineMs);
+      });
       try {
-        const data = await this.fetchRange(url, start, endInclusive, this.abort.signal);
+        const data = await Promise.race([
+          this.fetchRange(url, start, endInclusive, attemptAbort.signal),
+          timeout,
+        ]);
         this.fetchedBytes += data.byteLength;
         this.fetchedRequests += 1;
         return data;
       } catch (e) {
-        last = e;
+        // A deadline abandonment is retryable: the next attempt opens a
+        // fresh connection instead of waiting on the hung one forever.
+        last = timedOut ? new Error('stream segment timed out') : e;
         // A cancelled request means the viewer moved on; asking again would
         // only queue work nobody is waiting for.
-        if (this.abort.signal.aborted || (e as Error)?.name === 'AbortError') throw e;
+        if (this.abort.signal.aborted || (!timedOut && (e as Error)?.name === 'AbortError')) throw e;
         if (attempt + 1 < FETCH_ATTEMPTS) await sleep(FETCH_RETRY_MS);
+      } finally {
+        window.clearTimeout(timer);
+        try { this.abort.signal.removeEventListener('abort', onSessionAbort); } catch { /* gone */ }
       }
     }
     throw last instanceof Error ? last : new Error('stream range failed');
@@ -689,21 +743,38 @@ export class MseSession {
   private async append(track: Track, data: ArrayBuffer): Promise<boolean> {
     const sb = track.buffer;
     if (!sb || this.disposed) return false;
+    const deadlineMs = this.appendDeadlineMs ?? APPEND_TIMEOUT_MS;
     // One append at a time per SourceBuffer; wait for the current update to
-    // finish instead of throwing InvalidStateError.
+    // finish instead of throwing InvalidStateError. The wait is bounded:
+    // an update that never ends (a stuck remove, a wedged buffer) must
+    // count as a refusal so the caller can reclaim and retry once, then
+    // fail the session into the fallback — not park the pump forever.
+    const idleDeadline = Date.now() + deadlineMs;
     while (sb.updating && !this.disposed) {
+      const remaining = idleDeadline - Date.now();
+      if (remaining <= 0) return false;
       await new Promise<void>((resolve) => {
-        const done = () => { sb.removeEventListener('updateend', done); resolve(); };
+        let settled = false;
+        let timer = 0;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          sb.removeEventListener('updateend', done);
+          resolve();
+        };
+        timer = window.setTimeout(done, Math.min(2000, remaining));
         sb.addEventListener('updateend', done);
-        window.setTimeout(done, 2000);
       });
     }
     if (this.disposed) return false;
     return await new Promise<boolean>((resolve) => {
       let settled = false;
+      let timer = 0;
       const finish = (ok: boolean) => {
         if (settled) return;
         settled = true;
+        window.clearTimeout(timer);
         sb.removeEventListener('updateend', onEnd);
         sb.removeEventListener('error', onError);
         resolve(ok);
@@ -712,6 +783,9 @@ export class MseSession {
       const onError = () => finish(false);
       sb.addEventListener('updateend', onEnd);
       sb.addEventListener('error', onError);
+      // The update itself is bounded too: neither `updateend` nor `error`
+      // firing must not leave this promise (and the pump) pending forever.
+      timer = window.setTimeout(() => finish(false), deadlineMs);
       // appendBuffer accepts the ArrayBuffer directly; wrapping it in another
       // Uint8Array copied every segment before it was handed to the decoder.
       // A throw (usually QuotaExceededError on a full buffer) must not be
